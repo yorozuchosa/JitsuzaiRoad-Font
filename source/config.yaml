@@ -1,0 +1,226 @@
+# JitsuzaiRoad Font 設定（Phase 0〜1 の雛形）
+# パスはすべてプロジェクトルートからの相対パス
+
+project:
+  region: hokkaido            # 既定の地方（各スクリプトの --region で上書き）
+  seed: 42
+
+# 全国は Geofabrik の地方別データで処理する。経度幅が広いので、地方ごとに歪みの小さい UTM ゾーンを使う
+# （中央経線 51N=123° 52N=129° 53N=135° 54N=141°）
+regions:
+  hokkaido: {crs: "EPSG:32654"}   # 139.3–145.8°E
+  tohoku:   {crs: "EPSG:32654"}   # 139.5–142.1°E
+  kanto:    {crs: "EPSG:32654"}   # 138.4–140.9°E（伊豆・小笠原含む）
+  chubu:    {crs: "EPSG:32653"}   # 135.5–139.2°E
+  kansai:   {crs: "EPSG:32653"}   # 134.0–136.6°E
+  chugoku:  {crs: "EPSG:32653"}   # 130.8–134.4°E
+  shikoku:  {crs: "EPSG:32653"}   # 132.0–134.8°E
+  kyushu:   {crs: "EPSG:32652"}   # 128.6–132.1°E（沖縄 122.9°E〜 を含む）
+
+data:
+  # {region} は実行時の地方名に置き換わる
+  osm_pbf: data/raw/osm/{region}-latest.osm.pbf
+  osm_snapshot_date: "2026-12-03"   # 取得日（MD5 照合済み）。動画概要欄の出典にも使う
+  admin_boundaries: data/raw/admin/N03-20260101/N03-20260101.geojson   # 国土数値情報 N03 2026年版 全国（2026-01-01時点）
+  filtered_out: data/filtered/roads_{region}.parquet
+  tiles_dir: data/tiles
+  crs: null                   # regions.<地方>.crs から自動設定
+
+chars:
+  base: "あいうえおかきくけこさしすせそたちつてとなにぬねのはひふへほまみむめもやゆよらりるれろわをん"
+  mvp_subset: "あいうくこしつてのへ"   # Phase 1 の動作確認用（null で全46文字）
+
+# ---------------- 01_filter_osm.py ----------------
+osm_filter:
+  highway_include:            # 航空写真で「道」と認識できるもの
+    - motorway
+    - trunk
+    - primary
+    - secondary
+    - tertiary
+    - unclassified
+    - residential
+    - living_street
+    - motorway_link
+    - trunk_link
+    - primary_link
+    - secondary_link
+    - tertiary_link
+    - service                 # ただし下の service_exclude を除外
+  highway_optional: [track, pedestrian]   # include_optional: true で追加
+  include_optional: false
+  exclude_parking: true       # false で駐車場内通路も残す（Phase 4.5 失敗例A 用）
+  service_exclude: [parking_aisle, driveway, drive-through]
+  exclude_tags:               # いずれかに一致したら除外
+    area: ["yes"]
+    access: ["private", "no"]
+    tunnel: ["yes", "building_passage"]   # 空撮で見えないため
+    highway: [construction, proposed, abandoned, platform]
+  min_component_length_m: 80  # 孤立した短い断片を除去
+  simplify_tolerance_m: 1.0
+  # 同一道路の上下線（並走2本線）を1本に寄せるか（ラスタ時の線幅で吸収するなら false）
+  merge_dual_carriageway: false
+
+# ---------------- 02_make_templates.py ----------------
+templates:
+  fonts:
+    - data/raw/fonts/BIZUDGothic-Regular.ttf
+    - data/raw/fonts/ZenMaruGothic-Regular.ttf
+  render_px: 512              # グリフを高解像度で描画 → スケルトン化
+  size_px: 64                 # 精密探索用テンプレート一辺
+  coarse_size_px: 32          # 粗探索用（半解像度）
+  glyph_fill_ratio: 0.80      # 枠に対するグリフの占有率
+  out_dir: data/templates
+  spur_prune_ratio: 0.7       # 線幅×この値より短いスケルトンのヒゲ（角の突起）を除去
+  stroke_px: 3                # 精密(64px): スケルトンを太らせた「道路があるべき」帯（+1）
+  dont_care_band_px: 3        # 精密(64px): その外側の「どちらでもよい」帯（0）
+  # 粗(32px)は枠が小さく帯を太らせると枠の大半が正領域になって識別できなくなるため、中心線のみ
+  coarse_pos_radius_px: 0.5   # 中心線からの距離がこれ以下 = +1（= スケルトン画素のみ）
+  coarse_dont_care_radius_px: 1.5
+  background_penalty: 0.3     # それより外で道路があったときのペナルティ（-λ）。0.0 で失敗例A を再現
+  # 正規化: 正領域の合計 = 1。負領域は「余計な道路1画素 = 一致1画素の λ 倍の減点」（per_pixel）
+  #         または負領域全体の合計 = -λ（area。都市部に甘くなる）
+  negative_norm: per_pixel
+  rotations:
+    coarse_step_deg: 15       # 24 方向
+    max_abs_deg: 180          # 回転の許容範囲（±45 に絞ると「読める向き」のみ）
+
+# ---------------- 03_rasterize_tiles.py ----------------
+raster:
+  # 1文字枠のメートル幅。03 は粗探索解像度 m/px = frame_m / coarse_size_px で保存する
+  # （精密探索 05 は候補周辺だけベクタから描き直すので、全域の高解像度タイルは作らない）
+  frame_widths_m: [200, 320, 500, 800, 1250, 2000]
+  line_width_px: 2            # 精密解像度（size_px）での道路線幅。粗解像度では比例縮小（最小1px）
+  tile_px: 2048
+  overlap_px: 64              # >= coarse_size_px（タイル境界をまたぐ文字を取りこぼさない）
+  min_road_ratio: 0.0002      # 道路画素がこれ未満のタイルは保存しない（海・山林スキップ。峠道1本は残る程度）
+  coarse_blur_sigma_px: 1.0   # 粗探索の角度刻み誤差を吸収するぼかし（2.0 だと疎な道路でも被覆9割超になり誤爆）
+  format: png                 # 1bit 相当で圧縮。npz も可
+
+# ---------------- 04_search_coarse.py ----------------
+search_coarse:
+  device: cuda                # GPU（torch FFT 相関）。cuda が無ければ cpu で動く（遅い）
+  chars_per_batch: 2          # 1回の FFT に載せる文字数（×フォント数×回転数のカーネル）。VRAM 12GB で 2
+  block_px: 512               # タイルをこの大きさのブロックに分けて FFT（カーネル FFT を事前計算・空ブロックを省略）
+  min_block_road_px: 30       # 道路画素がこれ未満のブロックは計算しない
+  peak_threshold: 0.35
+  nms_radius_frac: 0.5        # 枠幅 × この値以内の重複を抑制
+  topk_per_tile_per_char: 5
+  topk_per_char: 300          # 精密探索に回す件数
+  output: output/candidates/coarse_{region}.parquet
+  gallery_topn: 12            # 文字ごとの上位候補一覧画像に並べる数
+  # --- 誤爆の自動検出（failures/auto_suspects に退避） ---
+  hotspot_radius_m: 1000      # 別々の文字の上位候補がこの範囲に集中したら「重複事件」
+  hotspot_min_chars: 4
+  hotspot_top_per_char: 10
+  dense_flag: 0.30            # 枠内の道路画素率がこれ以上で上位3位に入ったら「市街地誤爆」
+
+# ---------------- 05_search_refine.py ----------------
+search_refine:
+  input: output/candidates/coarse_{region}.parquet
+  refined_out: output/candidates/refined_{region}.parquet   # 地方ごとの評価結果。--select-all で全国分をまとめて選定
+  angle_range_deg: 10         # 粗探索角 ± この範囲を
+  angle_step_deg: 1           # 1度刻み
+  scale_range: 0.25           # ±25%（粗探索の枠幅は約1.6倍刻みなので、その間を埋める）
+  scale_step: 0.05
+  shift_px: 4                 # 64px 枠での位置の微調整 ±px
+  template_line_px: 3         # 姿勢探索で道路を描く太さ（64px）。正領域の帯幅に合わせる
+  match_tol_px: 2.0           # 「線に沿っている」とみなす距離（64px 枠で）
+  workers: 12                 # 並列プロセス数（i7-10700 8C/16T）
+  metrics:
+    # final = w_template × テンプレート相関 + (1 − w_template) × F_β(coverage, precision)
+    #   coverage  : 文字の線のうち道路が沿っている割合
+    #   precision : 枠内の道路のうち文字の線上にある割合（余計な道路が少ないほど高い）
+    #   β < 1 で precision を重視。単純な重み付き平均では「ぬ」「あ」で住宅街の区画
+    #   （線92%/余計47%）が本物より上位に来たため、調和平均系に変更
+    w_template: 0.1
+    beta: 0.7
+  diversity_min_distance_m: 3000  # 同じ文字の上位候補同士の最小距離
+  cross_char_dedup:               # 別の文字が同じ交差点を取り合うのを防ぐ
+    enabled: true                 # false で失敗例B（く/へ・し/つ の重複）を再現
+    radius_m: 1000
+  topn_per_char: 15
+  record_stats: true              # 枠内道路総延長 m・回転角（北=0°）・枠幅 m を候補に記録（Phase 4.5 統計用）
+  save_run_config: true           # 探索に使った設定一式を結果フォルダに保存
+  out_dir: output/candidates
+  debug_dir: output/debug
+
+# ---------------- 失敗・誤爆画像の退避（全スクリプト共通） ----------------
+failures:
+  dir: output/video_assets/failures
+  auto_archive: true          # 各スクリプトが「誤爆らしい」と判定した画像を自動で退避
+  # デバッグ画像は output/debug/<script>/<実行日時>/ に毎回別保存し、上書き・自動削除しない
+  # 手動で退避: python src/keep_failure.py <画像> --tag <分類> --note "<メモ>"
+
+# ---------------- 06 以降（Phase 2+） ----------------
+gsi:
+  tile_url: "https://cyberjapandata.gsi.go.jp/xyz/seamlessphoto/{z}/{x}/{y}.jpg"
+  cache_dir: data/gsi_cache
+  request_interval_sec: 1.0   # 実際にダウンロードしたときだけ待つ（キャッシュ命中は待たない）
+  zoom_min: 14
+  zoom_max: 18
+  user_agent: "JitsuzaiRoadFont-review/0.1"
+
+review:
+  out_dir: output/candidates/review      # review.html と画像
+  view_px: 360                # 1候補の表示画像の一辺
+  view_scale: 1.5             # 文字枠の何倍の範囲を見せるか
+  photos_top_per_char: 5      # 航空写真を取る候補数（各文字の上位 N 件。再実行で増やせる・キャッシュは使い回し）
+  selected_out: output/selected_glyphs.json
+
+video:
+  resolution: [1920, 1080]
+  fps: 60
+  target_total_minutes: 9     # YouTube 投稿用（9分構成・8分超）
+  poster_resolution: [3840, 2160]
+  typing_demo:
+    text: "いろはにほへと ちりぬるを わかよたれそ つねならむ うゐのおくやま けふこえて あさきゆめみし ゑひもせす"
+    replace: {"ゐ": "い", "ゑ": "え"}   # 46文字フォントで表示するための置換
+    frames_per_char: 12         # 60fps で 0.2 秒/文字（打鍵SEと同期）
+  failures_dir: output/video_assets/failures
+  scan_animation:
+    rotation_step_deg: 10       # 解説クリップ用（36方向）。実探索の刻みとは独立
+    duration_sec: 8
+  # ダッシュボード下部バーに常時表示する出典（2点併記で固定）
+  dashboard_footer: "出典：国土地理院（地理院タイルを加工して作成） / Map data © OpenStreetMap contributors"
+  # 概要欄・エンドクレジット用
+  attribution:
+    - "Map data © OpenStreetMap contributors (ODbL) https://www.openstreetmap.org/copyright"
+    - "出典：国土地理院（地理院タイル「全国最新写真（シームレス）」を加工して作成）"
+    - "出典：国土交通省 国土数値情報（行政区域データ）を加工して作成"
+
+font:
+  # 07_build_font.py で name テーブルと README に埋め込む
+  copyright: "Map data © OpenStreetMap contributors (ODbL: https://www.openstreetmap.org/copyright)"
+  license: "SIL Open Font License 1.1"
+  bundle_with_zip: [README.txt, selected_glyphs.json]   # selected_glyphs.json は ODbL（ODbL 4.6 条対応）
+  family: JitsuzaiRoad
+  family_ja: 実在道路
+  version: "0.1"
+  out_dir: output/font
+  ofl_source: data/raw/fonts/OFL-ZenMaruGothic.txt     # OFL 1.1 本文の流用元（著作権行だけ差し替える）
+  upm: 1000
+  ascent: 880                 # 文字枠（1文字の正方形）を [0,1000]×[-120,880] に対応させる
+  descent: -120
+  stroke_units: 72            # 道路の線幅（フォント単位）。枠の大きさに関係なく全文字で同じ太さ
+  road_filter: near_glyph     # near_glyph: お手本の中心線の近くの道路だけ使う / all: 枠内の道路を全部
+  near_glyph_tol: 45          # お手本の中心線からこの距離（単位）以内の道路を使う
+  min_piece_factor: 2.6       # tol×この値より短い道路片（横切るだけの道）は捨てる
+  simplify_units: 1.5
+  small_kana: {chars: "ぁぃぅぇぉっゃゅょゎ", from: "あいうえおつやゆよわ", scale: 0.62, center: [470, 230]}
+  voiced:
+    base_scale: 0.88          # 濁点・半濁点付きは元の字を少し縮めて左下へ
+    base_shift: [-35, -40]
+    mark_box: 230             # 点の大きさ（単位）
+    mark_center: [830, 745]
+  parts:                      # 濁点＝並走する短い直線道路2本、半濁点・句点＝ロータリー、読点＝短い曲がった道
+    cache: output/font/parts_candidates.json
+    roundabout_len_m: [40, 260]
+    roundabout_min_circularity: 0.92
+    tick_len_m: [35, 150]
+    tick_min_straightness: 0.985
+    tick_max_angle_diff_deg: 6
+    tick_perp_ratio: [0.35, 0.8]   # 2本の間隔／長さ
+    tick_max_along_ratio: 0.2
+    comma_len_m: [30, 90]
+    comma_straightness: [0.90, 0.96]
