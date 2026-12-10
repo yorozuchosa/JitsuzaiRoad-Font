@@ -1,229 +1,46 @@
-"""Phase 1: 精密探索。粗探索の候補を道路ベクタから 64px で描き直し、姿勢を詰めて最終スコアを付ける。
+"""P6: 精密評価・選定。粗探索（04a/04b/04c）の候補の姿勢を詰め、P6 の指標を測り、全国で選ぶ。
 
-各候補について（並列プロセス）:
-  1. 候補周辺の道路だけを取り出し、「文字が正立する向き」に回した 64px 枠に描く
-     （テンプレートではなく地図側を回すので、1°刻みでも補間による劣化がない）
-  2. 角度 ±angle_range（1°刻み）× 縮尺 ±scale_range × 位置 ±shift_px を総当たりし、
-     3値テンプレート相関が最大の姿勢を選ぶ
-  3. 最良姿勢で次の指標を計算
-       coverage  : 文字の中心線のうち、道路が match_tol_px 以内に沿っている割合
-       precision : 枠内の道路のうち、文字の中心線から match_tol_px 以内にある割合
-       f1        : 上の2つの調和平均（動画で見せる「一致度%」）
-       final     : w_template×テンプレート相関 + (1−w_template)×F_β（β<1 で余計な道路を重く罰する）
-  4. 枠内の実在道路の総延長 m、都道府県・市区町村名（国土数値情報）を付与
-選定:
-  final の高い順に、同じ文字は diversity_min_distance_m 以上、別の文字とは
-  cross_char_dedup.radius_m 以上離れているものだけを採り、文字ごとに topn_per_char 件。
-  別の文字と場所を取り合って落ちた候補は「重複事件」として failures/duplicate_chars に退避。
+地方ごと（--region。並列プロセス）:
+  1. 姿勢を詰める（refine_pose：64px テンプレート相関で 角度 ±10° × 縮尺 ±25% × 位置 ±4px）。
+     面白枠（04c）の候補は 04c の姿勢のまま（字が単純すぎて姿勢探索が意味を持たない）
+  2. 指標（refine_metrics）：部品ごとの被覆率・gap_clear・双方向 Chamfer・文脈・交差点・紛らわしさ・一意さ・道路の種類
+     04c の候補は 04c と同じ「駐車場だけ除いた」道路で測る
+  3. 門と段（tier）：本来の門（search_refine.gate）を通れば main。04b の準候補・門を 1 段緩めて通るものは fallback
+  4. 機械スコア：05b の較正の重み（data/calibration/weights.json）があればそれ、無ければ較正前の式
+     面白枠の字（D 型）は 04c のスコア（孤立 × 迫力）
+選定（--select-only、または地方の評価のあと）:
+  - v1 の 46 地点と部品（゛゜ など）の地点を「使用済み」とし、その 1 km 以内は使わない
+  - 同じ字どうしは 3 km、別の字とは 1 km 以上離す（スコアの高い順に貪欲に）
+  - 1 字 18 件。枠幅の帯（小 <400 m・中 400〜1,200 m・大 ≥1,200 m）ごとに最低 4 件をまず取り、残りを帯を問わず埋める
+  - main の選定が全国で 5 件未満の字にだけ、fallback を足す（一覧に「準」と明記）
+  - 面白枠の字は、最長・最も孤立 のそれぞれ上位を先に入れる
 
 出力:
-  output/candidates/refined_all.parquet   全候補の評価結果（選定フラグ付き）
-  output/candidates/top_candidates.json   文字ごとの上位 N 件（06 の review.html の入力）
+  output/candidates/refined_<地方>.parquet   地方の全候補の評価
+  output/candidates/refined_all.parquet       全国（選定の印つき）
+  output/candidates/top_candidates.json       字ごとの選定（06 の review の入力）
+  output/video_assets/episodes/               選定候補のエピソード用の一覧（CSV・JSON）
 """
 from __future__ import annotations
 
 import argparse
 import json
-import math
 import shutil
-from concurrent.futures import ProcessPoolExecutor
 
-import cv2
 import geopandas as gpd
 import numpy as np
 import pandas as pd
 import pyproj
-import shapely
-from tqdm import tqdm
 
-from common import (ROOT, RUN_ID, Timer, add_region_arg, archive_failure, debug_run_dir, get_logger, imwrite,
-                    load_config, rpath,
-                    write_json)
+import refine_metrics as rm
+import refine_pose as rp
+from common import (ROOT, RUN_ID, Timer, add_region_arg, apply_overrides, archive_failure, debug_run_dir,
+                    get_logger, imwrite, load_config, read_candidates, rel, rpath, video_asset, write_json)
 
 log = get_logger("05_refine")
-S = 64
-G: dict = {}   # ワーカープロセス内の共有データ
 
 
-# ---------------------------------------------------------------- データ読み込み（ワーカー・本体共通）
-def load_shared(cfg: dict) -> dict:
-    tcfg, rc = cfg["templates"], cfg["search_refine"]
-    gdf = gpd.read_parquet(rpath(cfg["data"]["filtered_out"]))
-    geoms = gdf.geometry.values
-    tdir = rpath(tcfg["out_dir"])
-    lam = float(tcfg["background_penalty"])
-    weights, skel, cidx = {}, {}, None
-    for fp in tcfg["fonts"]:
-        stem = rpath(fp).stem
-        d = np.load(tdir / f"{stem}.npz")
-        z = d["fine_zone"]
-        pos, neg = (z == 1), (z == -1)
-        npos = pos.sum((-1, -2), keepdims=True).clip(min=1)
-        if tcfg.get("negative_norm", "per_pixel") == "per_pixel":
-            w = pos / npos - lam * neg / npos
-        else:
-            w = pos / npos - lam * neg / neg.sum((-1, -2), keepdims=True).clip(min=1)
-        weights[stem] = w.astype(np.float32)
-        cidx = {c: i for i, c in enumerate(d["chars"].tolist())}
-        sk = json.load(open(tdir / f"{stem}_skeleton.json", encoding="utf-8"))["glyphs"]
-        skel[stem] = {c: np.asarray(g["points"], np.float32) for c, g in sk.items()}
-    a = rc["angle_range_deg"]
-    return {
-        "geoms": geoms, "tree": shapely.STRtree(geoms),
-        "weights": weights, "skel": skel, "cidx": cidx,
-        "dangles": np.arange(-a, a + 1e-6, rc["angle_step_deg"]),
-        "scales": 1 + np.arange(-rc["scale_range"], rc["scale_range"] + 1e-6, rc["scale_step"]),
-        "shift": int(rc["shift_px"]), "thick": int(rc["template_line_px"]), "tol": float(rc["match_tol_px"]),
-        "w": rc["metrics"],
-    }
-
-
-def init_worker(cfg: dict):
-    G.update(load_shared(cfg))
-
-
-# ---------------------------------------------------------------- 幾何
-def local_coords(sh, cx, cy, R):
-    idx = sh["tree"].query(shapely.box(cx - R, cy - R, cx + R, cy + R))
-    if len(idx) == 0:
-        return None
-    coords, gi = shapely.get_coordinates(sh["geoms"][idx], return_index=True)
-    return coords - (cx, cy), np.flatnonzero(np.diff(gi)) + 1
-
-
-def render(coords, splits, angle_deg, Fk, size, margin, thick) -> np.ndarray:
-    """中心からの相対座標(m)を、文字が正立する向き（地図上で angle 回っている分を戻す）で描く。"""
-    t = math.radians(angle_deg)
-    c, s = math.cos(t), math.sin(t)
-    u = coords[:, 0] * c + coords[:, 1] * s
-    v = -coords[:, 0] * s + coords[:, 1] * c
-    col = (u / Fk + 0.5) * size + margin
-    row = (0.5 - v / Fk) * size + margin
-    pts = (np.column_stack((col, row)) * 16).astype(np.int32)
-    img = np.zeros((size + 2 * margin, size + 2 * margin), np.uint8)
-    cv2.polylines(img, np.split(pts, splits), False, 1, thick, cv2.LINE_8, 4)
-    return img
-
-
-def uv_to_world(u, v, angle_deg):
-    t = math.radians(angle_deg)
-    return u * math.cos(t) - v * math.sin(t), u * math.sin(t) + v * math.cos(t)
-
-
-def frame_polygon(cx, cy, Fk, angle_deg):
-    h = Fk / 2
-    pts = [uv_to_world(u, v, angle_deg) for u, v in ((-h, -h), (h, -h), (h, h), (-h, h))]
-    return shapely.Polygon([(cx + x, cy + y) for x, y in pts])
-
-
-# ---------------------------------------------------------------- 1 候補の評価
-def evaluate(rec: dict) -> dict | None:
-    sh = G
-    m, thick = sh["shift"], sh["thick"]
-    W = sh["weights"][rec["font"]][sh["cidx"][rec["char"]]]
-    Fmax = rec["frame_m"] * sh["scales"].max()
-    loc = local_coords(sh, rec["cx"], rec["cy"], Fmax * (0.75 + m / S))
-    if loc is None:
-        return None
-    coords, splits = loc
-
-    best = (-1e9, 0.0, 1.0, (m, m))
-    for sc in sh["scales"]:
-        Fk = rec["frame_m"] * sc
-        for a in rec["angle_deg"] + sh["dangles"]:
-            img = render(coords, splits, a, Fk, S, m, thick).astype(np.float32)
-            res = cv2.matchTemplate(img, W, cv2.TM_CCORR)
-            _, mx, _, ml = cv2.minMaxLoc(res)
-            if mx > best[0]:
-                best = (mx, float(a), float(sc), ml)
-    tscore, ang, sc, (dx, dy) = best
-    Fk = rec["frame_m"] * sc
-    du, dv = (dx - m) * Fk / S, -(dy - m) * Fk / S
-    wx, wy = uv_to_world(du, dv, ang)
-    cx, cy = rec["cx"] + wx, rec["cy"] + wy
-    coords2 = coords - (wx, wy)
-
-    road1 = render(coords2, splits, ang, Fk, S, 0, 1)
-    pts = np.clip((sh["skel"][rec["font"]][rec["char"]] * S).astype(int), 0, S - 1)
-    dist_road = cv2.distanceTransform((road1 == 0).astype(np.uint8), cv2.DIST_L2, 3)
-    coverage = float(np.mean(dist_road[pts[:, 1], pts[:, 0]] <= sh["tol"]))
-    sk_img = np.zeros((S, S), np.uint8)
-    sk_img[pts[:, 1], pts[:, 0]] = 1
-    dist_g = cv2.distanceTransform((sk_img == 0).astype(np.uint8), cv2.DIST_L2, 3)
-    rp = road1 > 0
-    precision = float(np.mean(dist_g[rp] <= sh["tol"])) if rp.any() else 0.0
-    f1 = 2 * coverage * precision / (coverage + precision) if coverage + precision > 0 else 0.0
-    w = sh["w"]
-    b2 = w["beta"] ** 2
-    fbeta = (1 + b2) * coverage * precision / (b2 * precision + coverage) if coverage + precision > 0 else 0.0
-    final = w["w_template"] * tscore + (1 - w["w_template"]) * fbeta
-
-    poly = frame_polygon(cx, cy, Fk, ang)
-    idx = sh["tree"].query(poly)
-    road_len = float(shapely.length(shapely.intersection(sh["geoms"][idx], poly)).sum()) if len(idx) else 0.0
-
-    return {
-        "char": rec["char"], "font": rec["font"], "coarse_rank": int(rec["rank"]),
-        "coarse_score": float(rec["score"]), "coarse_frame_m": float(rec["frame_m"]),
-        "angle_deg": round(((ang + 180) % 360) - 180, 1), "scale": round(sc, 3), "frame_m": round(Fk, 1),
-        "cx": cx, "cy": cy, "template_score": float(tscore), "coverage": coverage, "precision": precision,
-        "f1": f1, "density": float(rp.mean()), "road_length_m": road_len, "final": float(final),
-    }
-
-
-# ---------------------------------------------------------------- 選定
-def select(df: pd.DataFrame, topn: int, same_r: float, cross: dict):
-    """final の高い順に貪欲に採用。別文字との取り合いで落ちたものを conflicts として返す。"""
-    df = df.sort_values("final", ascending=False).reset_index(drop=True)
-    # 地方ごとに UTM ゾーンが違うので、距離は緯度経度から求めた地心直交座標（m）で測る
-    lat, lon = np.radians(df["lat"].to_numpy()), np.radians(df["lon"].to_numpy())
-    xyz = 6371008.8 * np.column_stack((np.cos(lat) * np.cos(lon), np.cos(lat) * np.sin(lon), np.sin(lat)))
-    kept_xy, kept_char, kept_idx = [], [], []
-    count = {}
-    sel_rank = np.zeros(len(df), int)
-    conflicts = []
-    cross_on, cross_r = cross.get("enabled", True), float(cross.get("radius_m", 1000))
-    for i, r in enumerate(df.itertuples()):
-        if count.get(r.char, 0) >= topn:
-            continue
-        if kept_xy:
-            d = np.linalg.norm(np.asarray(kept_xy) - xyz[i], axis=1)
-            ch = np.asarray(kept_char)
-            if np.any((ch == r.char) & (d < same_r)):
-                continue
-            clash = (ch != r.char) & (d < cross_r)
-            if np.any(clash):
-                j = int(np.flatnonzero(clash)[np.argmin(d[clash])])
-                conflicts.append((i, kept_idx[j]))
-                if cross_on:
-                    continue
-        kept_xy.append(xyz[i])
-        kept_char.append(r.char)
-        kept_idx.append(i)
-        count[r.char] = count.get(r.char, 0) + 1
-        sel_rank[i] = count[r.char]
-    df["selected_rank"] = sel_rank
-    return df, conflicts
-
-
-# ---------------------------------------------------------------- 可視化（本体プロセス）
-def upright_view(sh, r, size=192, margin=32) -> np.ndarray:
-    loc = local_coords(sh, r.cx, r.cy, r.frame_m * (0.75 + margin / size))
-    img = np.full((size + 2 * margin, size + 2 * margin, 3), 22, np.uint8)
-    if loc is not None:
-        lines = render(loc[0], loc[1], r.angle_deg, r.frame_m, size, margin, 2)
-        img[lines > 0] = (235, 235, 235)
-    pts = (sh["skel"][r.font][r.char] * size + margin).astype(int)
-    ov = img.copy()
-    for x, y in pts[::2]:
-        cv2.circle(ov, (int(x), int(y)), 2, (80, 200, 60), -1)
-    img = cv2.addWeighted(ov, 0.55, img, 0.45, 0)
-    cv2.rectangle(img, (margin, margin), (margin + size - 1, margin + size - 1), (0, 140, 255), 1)
-    return img
-
-
-
-
+# ---------------------------------------------------------------- 住所
 def load_admin(cfg) -> gpd.GeoDataFrame:
     """国土数値情報 N03（全国 GeoJSON は大きいので、初回に必要列だけ GeoParquet にキャッシュ）。"""
     src = rpath(cfg["data"]["admin_boundaries"])
@@ -252,123 +69,341 @@ def earth_xyz(lat, lon) -> np.ndarray:
     return 6371008.8 * np.stack((np.cos(lat) * np.cos(lon), np.cos(lat) * np.sin(lon), np.sin(lat)), -1)
 
 
-# ---------------------------------------------------------------- 地方ごとの精密評価
+def add_lonlat(df, crs):
+    inv = pyproj.Transformer.from_crs(crs, "EPSG:4326", always_xy=True)
+    df["lon"], df["lat"] = inv.transform(df["cx"].to_numpy(), df["cy"].to_numpy())
+    df["crs"] = crs
+    df["meridian_convergence_deg"] = pyproj.Proj(crs).get_factors(
+        df["lon"].to_numpy(), df["lat"].to_numpy()).meridian_convergence
+    return df
+
+
+# ---------------------------------------------------------------- 門・段・スコア
+def gate(df, g, relax=None):
+    r = relax or {}
+    v = lambda k: g[k] - r.get(k, 0.0)
+    return ((df["comp_cov_min"] >= v("comp_cov_min")) & (df["part_cov_min"] >= v("part_cov_min"))
+            & (df["hole_closed"] >= v("hole_closed_min"))
+            & (df["coverage"] >= v("coverage_min"))
+            & (df["precision"] >= v("precision_min")) & (df["gap_open"] >= v("gap_open_min")))
+
+
+def assign_tier(df, rc):
+    g = rc["gate"]
+    strict = gate(df, g)
+    loose = gate(df, g, g.get("fallback_relax"))
+    coarse_fb = df["coarse_tier"].eq("fallback")
+    fun = df["route"].eq("04c")   # 面白枠は 04c の門で選び済み
+    df["tier"] = np.where(fun | (strict & ~coarse_fb), "main", np.where(loose, "fallback", "out"))
+    return df
+
+
+def add_scores(cfg, df):
+    df["score_default"] = rm.default_score(df)
+    W = rm.load_weights(cfg)
+    if W is not None and (cfg.get("calibration") or {}).get("use", True):
+        df["score_cal"] = rm.calibrated_score(df, W)
+        base = df["score_cal"]
+        df["score_kind"] = f"calibrated:{W.get('run_id', '')}"
+    else:
+        base = df["score_default"]
+        df["score_kind"] = "default"
+    fun = df["route"].eq("04c")
+    df["score"] = np.where(fun, df["coarse_score"], base)
+    df["machine_rank"] = df.groupby("char")["score"].rank(ascending=False, method="first").astype(int)
+    return df
+
+
+# ---------------------------------------------------------------- 地方ごとの評価
 def refine_region(args, cfg) -> pd.DataFrame:
     rc = cfg["search_refine"]
     region = cfg["project"]["region"]
-    cand = pd.read_parquet(rpath(rc["input"]))
+    cand = read_candidates(cfg)
     if args.chars:
         cand = cand[cand["char"].isin(list(args.chars))]
     if args.limit_per_char:
         cand = cand[cand["rank"] <= args.limit_per_char]
-    recs = cand[["char", "font", "angle_deg", "frame_m", "cx", "cy", "score", "rank"]].to_dict("records")
+    cand = cand.reset_index(drop=True)
+    cand["coarse_tier"] = cand["tier"].fillna("main") if "tier" in cand else "main"
+    fun_cols = ["iso_frame", "iso_ring", "isolation", "impact", "rank_longest", "rank_isolated"]
     nproc = args.workers or rc["workers"]
-    log.info(f"[{region}] candidates={len(recs):,}  chars={cand['char'].nunique()}  workers={nproc}")
+    log.info(f"[{region}] candidates={len(cand):,}  chars={cand['char'].nunique()}  "
+             f"routes={cand['route'].value_counts().to_dict()}  workers={nproc}")
 
-    with Timer(log, f"[{region}] refine"):
-        with ProcessPoolExecutor(nproc, initializer=init_worker, initargs=(cfg,)) as ex:
-            results = list(tqdm(ex.map(evaluate, recs, chunksize=16), total=len(recs), ncols=90, mininterval=5))
-    df = pd.DataFrame([r for r in results if r])
+    def keep(r):
+        return {"route": r["route"], "type": r["type"], "coarse_rank": int(r["rank"]),
+                "coarse_score": float(r["score"]), "coarse_tier": r["coarse_tier"],
+                "coarse_frame_m": float(r["frame_m"]), "coarse_angle_deg": float(r["angle_deg"])}
+
+    pose = cand[cand["route"] != "04c"]
+    recs = [{"char": r["char"], "font": r["font"], "cx": r["cx"], "cy": r["cy"], "frame_m": r["frame_m"],
+             "angle_deg": r["angle_deg"], "_keep": keep(r)} for r in pose.to_dict("records")]
+    parts = []
+    if recs:
+        with Timer(log, f"[{region}] pose ({len(recs):,})"):
+            dfa = pd.DataFrame(rp.run_pool(cfg, recs, nproc, "search", region))
+        with Timer(log, f"[{region}] metrics (search roads)"):
+            RC = rm.RoadContext(cfg, "search")
+            parts.append(rm.measure(cfg, RC, dfa, dfa[["char", "cx", "cy"]], {}, log))
+            del RC
+    fun = cand[cand["route"] == "04c"]
+    if len(fun):
+        d = fun[["char", "font", "cx", "cy", "frame_m", "angle_deg"] + [c for c in fun_cols if c in fun]].copy()
+        for k, v in pd.DataFrame([keep(r) for r in fun.to_dict("records")], index=fun.index).items():
+            d[k] = v
+        with Timer(log, f"[{region}] metrics (simple roads, 04c)"):
+            RC = rm.RoadContext(cfg, cfg["search_fun"]["roads"])
+            parts.append(rm.measure(cfg, RC, d, d[["char", "cx", "cy"]], {}, log))
+            del RC
+    df = pd.concat(parts, ignore_index=True)
     df["region"] = region
-    df["crs"] = cfg["data"]["crs"]
-    inv = pyproj.Transformer.from_crs(cfg["data"]["crs"], "EPSG:4326", always_xy=True)
-    df["lon"], df["lat"] = inv.transform(df["cx"].to_numpy(), df["cy"].to_numpy())
-    df["meridian_convergence_deg"] = pyproj.Proj(cfg["data"]["crs"]).get_factors(
-        df["lon"].to_numpy(), df["lat"].to_numpy()).meridian_convergence
+    df = add_lonlat(df, cfg["data"]["crs"])
     df = reverse_geocode(df, load_admin(cfg))
+    df = assign_tier(df, rc)
+    df = add_scores(cfg, df)
     df["run_id"] = RUN_ID
-    out = rpath(rc["refined_out"])
+    out = rpath(args.out or rc["refined_out"])
     df.to_parquet(out, index=False)
-    log.info(f"wrote {out.relative_to(ROOT)}  ({len(df):,} rows)")
+    log.info(f"wrote {rel(out)}  ({len(df):,} rows)  tier {df['tier'].value_counts().to_dict()}")
     return df
 
 
-# ---------------------------------------------------------------- 全国選定・出力
+def rescore(args, cfg):
+    rc = cfg["search_refine"]
+    p = rpath(args.out or rc["refined_out"])
+    df = pd.read_parquet(p)
+    df["uniqueness"] = rm.uniqueness(df, df[["char", "cx", "cy"]])
+    df = add_scores(cfg, assign_tier(df, rc))
+    df.to_parquet(p, index=False)
+    log.info(f"rescored {rel(p)}  ({len(df):,} rows)  {df['score_kind'].iloc[0]}  tier {df['tier'].value_counts().to_dict()}")
+
+
+# ---------------------------------------------------------------- 使用済みの地点
+def used_sites(cfg) -> pd.DataFrame:
+    """v1 で採用した 46 字の地点と、部品（゛゜ など）の地点。"""
+    sel = cfg["search_refine"]["selection"]
+    rows = []
+    v1 = json.loads(rpath(sel["v1_selected"]).read_text(encoding="utf-8"))
+    for g in v1["glyphs"]:
+        if g.get("lat") is not None:
+            rows.append({"what": f"v1:{g['char']}", "lat": g["lat"], "lon": g["lon"]})
+    p = rpath(sel["v1_parts"])
+    if p.exists():
+        for k, v in json.loads(p.read_text(encoding="utf-8"))["parts"].items():
+            rows.append({"what": f"v1部品:{k}", "lat": v["lat"], "lon": v["lon"]})
+    return pd.DataFrame(rows)
+
+
+def band_of(F, bands):
+    return np.where(F < bands[0], "小", np.where(F < bands[1], "中", "大"))
+
+
+# ---------------------------------------------------------------- 全国選定
+def select(df: pd.DataFrame, sel: dict, used: pd.DataFrame):
+    """返り値 (df に selected_rank・band・sel_pass・near_used を足したもの, 取り合いの組, 字ごとの main の数, 準候補を使った字)。"""
+    from scipy.spatial import cKDTree
+
+    df = df.sort_values("score", ascending=False).reset_index(drop=True)
+    xyz = earth_xyz(df["lat"].to_numpy(), df["lon"].to_numpy())
+    df["band"] = band_of(df["frame_m"].to_numpy(), sel["bands_m"])
+    topn, bmin = int(sel["topn_per_char"]), int(sel["band_min"])
+    same_r, cross_r, used_r = float(sel["same_char_m"]), float(sel["cross_char_m"]), float(sel["used_m"])
+
+    near_used = np.zeros(len(df), bool)
+    if len(used):
+        t = cKDTree(earth_xyz(used["lat"].to_numpy(), used["lon"].to_numpy()))
+        near_used = t.query_ball_point(xyz, used_r, return_length=True) > 0
+    df["near_used"] = near_used
+
+    kept_xyz, kept_char, kept_i = [], [], []
+    count, bcount, pcount = {}, {}, {}
+    taken = np.zeros(len(df), bool)
+    sel_pass = np.full(len(df), "", object)
+    conflicts = []
+    ok_main = (df["tier"] == "main").to_numpy() & ~near_used
+    ok_fb = (df["tier"] == "fallback").to_numpy() & ~near_used
+    chars = df["char"].to_numpy()
+    bands = df["band"].to_numpy()
+
+    def try_take(i, tag):
+        ch = chars[i]
+        if kept_xyz:
+            d = np.linalg.norm(np.asarray(kept_xyz) - xyz[i], axis=1)
+            kc = np.asarray(kept_char)
+            if np.any((kc == ch) & (d < same_r)):
+                return False
+            clash = (kc != ch) & (d < cross_r)
+            if np.any(clash):
+                j = int(np.flatnonzero(clash)[np.argmin(d[clash])])
+                conflicts.append((i, kept_i[j]))
+                return False
+        kept_xyz.append(xyz[i])
+        kept_char.append(ch)
+        kept_i.append(i)
+        count[ch] = count.get(ch, 0) + 1
+        bcount[(ch, bands[i])] = bcount.get((ch, bands[i]), 0) + 1
+        pcount[(ch, tag)] = pcount.get((ch, tag), 0) + 1
+        taken[i] = True
+        sel_pass[i] = tag
+        return True
+
+    # 0: 面白枠の字は 最長・最も孤立 の上位を先に
+    fun = (df["route"] == "04c").to_numpy()
+    if fun.any():
+        f = df[fun & ok_main]
+        for ch, g in f.groupby("char"):
+            for col, n in (("frame_m", int(sel["fun_longest"])), ("isolation", int(sel["fun_isolated"]))):
+                if col not in g:
+                    continue
+                for i in g.sort_values(col, ascending=False).index:
+                    if pcount.get((ch, f"fun_{col}"), 0) >= n:
+                        break
+                    if not taken[i]:
+                        try_take(i, f"fun_{col}")
+    # 1: 帯ごとに最低 bmin 件
+    for i in np.flatnonzero(ok_main):
+        if not taken[i] and count.get(chars[i], 0) < topn and bcount.get((chars[i], bands[i]), 0) < bmin:
+            try_take(i, "band")
+    # 2: 残りを帯を問わず
+    for i in np.flatnonzero(ok_main):
+        if not taken[i] and count.get(chars[i], 0) < topn:
+            try_take(i, "fill")
+    # 3: main の選定が全国で fallback_if_below 件未満の字だけ、準候補で埋める
+    n_main = {ch: count.get(ch, 0) for ch in np.unique(chars)}
+    weak = {ch for ch, n in n_main.items() if n < int(sel["fallback_if_below"])}
+    for i in np.flatnonzero(ok_fb):
+        if chars[i] in weak and not taken[i] and count.get(chars[i], 0) < topn:
+            try_take(i, "fallback")
+    df["sel_pass"] = sel_pass
+    df["selected_rank"] = 0
+    df.loc[taken, "selected_rank"] = (df[taken].groupby("char")["score"]
+                                      .rank(ascending=False, method="first").astype(int))
+    return df, conflicts, n_main, weak
+
+
+# ---------------------------------------------------------------- 一覧画像など
 class SharedCache:
-    """一覧画像用に地方ごとの道路データを読み込む（メモリ節約のため直近2地方だけ保持）。"""
+    """一覧画像用に地方ごとの道路データを読み込む（メモリ節約のため直近 1 つだけ保持）。"""
 
     def __init__(self, config_path):
         self.config_path, self.d = config_path, {}
 
-    def get(self, region):
-        if region not in self.d:
-            if len(self.d) >= 2:
-                self.d.pop(next(iter(self.d)))
-            self.d[region] = load_shared(load_config(self.config_path, region))
-        return self.d[region]
+    def get(self, region, purpose="search"):
+        k = (region, purpose)
+        if k not in self.d:
+            self.d.clear()
+            self.d[k] = rp.load_shared(load_config(self.config_path, region), purpose)
+        return self.d[k]
+
+
+EPISODE_COLS = ["char", "selected_rank", "tier", "sel_pass", "band", "route", "prefecture", "municipality",
+                "lat", "lon", "frame_m", "angle_deg", "road_types", "road_major", "road_link", "road_roundabout",
+                "road_bridge", "road_length_m", "score", "score_kind", "machine_rank", "coarse_rank", "shape",
+                "coverage", "part_cov_min", "precision", "f1", "gap_open", "chamfer_g2r", "chamfer_r2g", "rival",
+                "rival_margin", "uniqueness", "grid", "ring_lines", "crossings_excess", "ring_bonus", "region"]
 
 
 def select_and_report(args, cfg, dbg):
     from vis import caption, grid
 
     rc = cfg["search_refine"]
+    sel = rc["selection"]
     out_dir = rpath(rc["out_dir"])
     known = set(cfg.get("regions") or {})
     files = [f for f in sorted(out_dir.glob("refined_*.parquet")) if f.stem.removeprefix("refined_") in known]
     df = pd.concat([pd.read_parquet(f) for f in files], ignore_index=True)
     regions = sorted(df["region"].unique())
     log.info(f"select: {len(df):,} rows from {len(files)} region(s): {', '.join(regions)}")
-    df, conflicts = select(df, rc["topn_per_char"], rc["diversity_min_distance_m"], rc["cross_char_dedup"])
+    # 機械順位は全国で付け直す（地方ごとの評価では地方の中の順位）
+    df["machine_rank"] = df.groupby("char")["score"].rank(ascending=False, method="first").astype(int)
+    used = used_sites(cfg)
+    df, conflicts, n_main, weak = select(df, sel, used)
     df.to_parquet(out_dir / "refined_all.parquet", index=False)
+    log.info(f"使用済みの地点の近くで除外 {int(df['near_used'].sum()):,} 件 / main の選定が "
+             f"{sel['fallback_if_below']} 件未満で準候補を使った字: {''.join(sorted(weak)) or 'なし'}")
 
-    chars_order = [c for c in cfg["chars"]["base"] if c in set(df["char"])]
+    order = cfg["chars"]["base"]
+    chars_order = [c for c in order if c in set(df["char"])]
+    S = df[df["selected_rank"] > 0].sort_values(["char", "selected_rank"])
     top = {}
     for ch in chars_order:
-        g = df[(df["char"] == ch) & (df["selected_rank"] > 0)].sort_values("selected_rank")
+        g = S[S["char"] == ch]
         top[ch] = [{
-            "rank": int(r.selected_rank), "lat": round(r.lat, 6), "lon": round(r.lon, 6),
-            "angle_deg": r.angle_deg, "frame_m": r.frame_m, "font": r.font,
-            "final": round(r.final, 4), "f1": round(r.f1, 4), "coverage": round(r.coverage, 4),
-            "precision": round(r.precision, 4), "template_score": round(r.template_score, 4),
-            "road_length_m": round(r.road_length_m, 1), "density": round(r.density, 4),
+            "rank": int(r.selected_rank), "tier": r.tier, "band": r.band, "pass": r.sel_pass, "route": r.route,
+            "lat": round(r.lat, 6), "lon": round(r.lon, 6), "angle_deg": r.angle_deg, "frame_m": r.frame_m,
+            "font": r.font, "score": round(float(r.score), 4), "machine_rank": int(r.machine_rank),
+            "shape": round(r.shape, 4), "coverage": round(r.coverage, 4), "part_cov_min": round(r.part_cov_min, 4),
+            "precision": round(r.precision, 4), "f1": round(float(r.f1), 4) if pd.notna(r.f1) else None,
+            "rival": r.rival, "rival_margin": round(r.rival_margin, 4), "grid": round(float(r.grid), 3),
+            "uniqueness": round(r.uniqueness, 3), "road_types": r.road_types,
+            "road_length_m": round(float(r.road_length_m), 1) if pd.notna(r.road_length_m) else None,
             "prefecture": r.prefecture, "municipality": r.municipality,
             "region": r.region, "crs": r.crs, "cx": round(r.cx, 2), "cy": round(r.cy, 2),
             "meridian_convergence_deg": round(float(r.meridian_convergence_deg), 3),
         } for r in g.itertuples()]
-    write_json(out_dir / "top_candidates.json", {"run_id": RUN_ID, "regions": regions,
-                                                 "cross_char_dedup": rc["cross_char_dedup"], "chars": top})
+    write_json(out_dir / "top_candidates.json", {"run_id": RUN_ID, "regions": regions, "selection": sel,
+                                                 "fallback_chars": "".join(sorted(weak)), "chars": top})
     log.info(f"wrote {(out_dir / 'top_candidates.json').relative_to(ROOT)}")
 
-    cache = SharedCache(args.config)
-    sel = df[df["selected_rank"] > 0]
-    views = {}
-    for region, g in sel.groupby("region"):
-        sh = cache.get(region)
-        for idx, r in zip(g.index, g.itertuples()):
-            views[idx] = upright_view(sh, r)
+    # ---- エピソード用の一覧（動画素材）
+    ep = S[[c for c in EPISODE_COLS if c in S]].copy()
+    ep["tier"] = ep["tier"].map({"main": "本採用候補", "fallback": "準候補"}).fillna(ep["tier"])
+    ep["n_main_nationwide"] = ep["char"].map(n_main)
+    for c in ("road_major", "road_link", "road_roundabout", "road_bridge", "shape", "coverage", "part_cov_min",
+              "precision", "f1", "gap_open", "rival_margin", "uniqueness", "grid", "ring_lines", "score",
+              "chamfer_g2r", "chamfer_r2g", "crossings_excess"):
+        if c in ep:
+            ep[c] = ep[c].astype(float).round(4)
+    ep["frame_m"] = ep["frame_m"].round(0)
+    meta = {"regions": regions, "rows": len(ep), "fallback_chars": "".join(sorted(weak))}
+    ep.to_csv(dbg / "episodes.csv", index=False, encoding="utf-8-sig")
+    if not args.no_assets:
+        video_asset(cfg, "episodes", data=ep, name=f"episodes_{RUN_ID}.csv",
+                    note="05 の選定候補（字ごと最大 18 件）の場所・実寸・道路の種類・機械スコアと順位", meta=meta)
+        video_asset(cfg, "episodes", data=json.loads(ep.to_json(orient="records", force_ascii=False)),
+                    name=f"episodes_{RUN_ID}.json", note="同じ内容の JSON", meta=meta)
 
+    # ---- 確認画像
+    cache = SharedCache(args.config)
+    fun_roads = cfg["search_fun"]["roads"]
+    views = {}
+    for (region, route), g in S.groupby(["region", "route"]):
+        sh = cache.get(region, fun_roads if route == "04c" else "search")
+        for idx, r in zip(g.index, g.itertuples()):
+            views[idx] = rp.upright_view(sh, r)
     summary = {}
     for ch in chars_order:
-        g = sel[sel["char"] == ch].sort_values("selected_rank")
+        g = S[S["char"] == ch]
         if g.empty:
             continue
-        cells = [caption(views[idx], [f"#{r.selected_rank} 一致{r.f1:.0%} (線{r.coverage:.0%}/余{1 - r.precision:.0%})",
-                                      f"{int(r.frame_m)}m {r.angle_deg:+.0f}° {r.prefecture}{r.municipality}"], 13)
-                 for idx, r in zip(g.index, g.itertuples())]
-        imwrite(dbg / f"top_{cfg['chars']['base'].index(ch):02d}_{ch}.png", grid(cells, 5))
-        b = g.iloc[0]
-        summary[ch] = {"f1": round(b.f1, 3), "final": round(b.final, 3), "frame_m": b.frame_m,
-                       "place": f"{b.prefecture}{b.municipality}", "region": b.region}
+        cells = [caption(views[idx], [
+            f"#{r.selected_rank}{'準' if r.tier == 'fallback' else ''} [{r.band}] 機械{r.machine_rank}位 形{r.shape:.2f}",
+            f"{int(r.frame_m)}m {r.prefecture}{r.municipality}"], 13)
+            for idx, r in zip(g.index, g.itertuples())]
+        imwrite(dbg / f"top_{order.index(ch):02d}_{ch}.png", grid(cells, 6))
+        summary[ch] = {"n": len(g), "bands": g["band"].value_counts().to_dict(),
+                       "fallback": int((g["tier"] == "fallback").sum()), "n_main_nationwide": n_main.get(ch, 0)}
     write_json(dbg / "summary.json", summary)
 
     # ---- 別文字との取り合い（重複事件）を退避
-    if conflicts and cfg.get("failures", {}).get("auto_archive", True):
+    if conflicts and cfg.get("failures", {}).get("auto_archive", True) and not args.no_assets:
         seen, n = set(), 0
-        for i, j in sorted(conflicts, key=lambda p: -df.loc[p[0], "final"]):
+        for i, j in sorted(conflicts, key=lambda p: -df.loc[p[0], "score"]):
             a, b = df.loc[i], df.loc[j]
             key = tuple(sorted((a.char, b.char)))
             if key in seen or a.char == b.char:
                 continue
             seen.add(key)
-            cells = [caption(upright_view(cache.get(x.region), x),
-                             [f"「{x.char}」 一致{x.f1:.0%}  {int(x.frame_m)}m", f"{x.prefecture}{x.municipality}"], 14)
-                     for x in (b, a)]
+            cells = []
+            for x in (b, a):
+                sh = cache.get(x.region, fun_roads if x.route == "04c" else "search")
+                cells.append(caption(rp.upright_view(sh, x), [f"「{x.char}」 形{x['shape']:.2f}  {int(x.frame_m)}m",
+                                                            f"{x.prefecture}{x.municipality}"], 14))
             d = float(np.linalg.norm(earth_xyz(a.lat, a.lon) - earth_xyz(b.lat, b.lon)))
             p = dbg / f"conflict_{n:02d}_{b.char}_{a.char}.png"
             imwrite(p, grid(cells, 2))
-            note = f"「{b.char}」と「{a.char}」が {d:.0f}m 以内の同じ場所に一致" + \
-                   ("（除外済み）" if rc["cross_char_dedup"]["enabled"] else "（重複除外オフ）")
-            archive_failure(cfg, p, "duplicate_chars", note,
+            archive_failure(cfg, p, "duplicate_chars",
+                            f"「{b.char}」と「{a.char}」が {d:.0f}m 以内の同じ場所に一致（除外済み）",
                             {"script": "05_search_refine", "chars": b.char + a.char, "distance_m": round(d),
                              "lat": float(a.lat), "lon": float(a.lon), "place": f"{a.prefecture}{a.municipality}"})
             n += 1
@@ -384,20 +419,24 @@ def main():
     add_region_arg(ap)
     ap.add_argument("--chars", default=None, help="対象文字（省略時 粗探索の全文字）")
     ap.add_argument("--limit-per-char", type=int, default=None, help="粗探索上位 N 件だけ評価（試験用）")
-    ap.add_argument("--no-cross-dedup", action="store_true", help="別文字の重複除外を切る（失敗例B 再現）")
     ap.add_argument("--workers", type=int, default=None)
+    ap.add_argument("--out", default=None, help="地方の評価の出力先（試験用）")
     ap.add_argument("--select-only", action="store_true",
                     help="評価はせず、保存済みの refined_<地方>.parquet を全部まとめて全国選定だけやり直す")
     ap.add_argument("--no-select", action="store_true", help="この地方の評価だけ行い、全国選定はしない")
+    ap.add_argument("--no-assets", action="store_true", help="動画素材（episodes）に書かない（試験用）")
+    ap.add_argument("--rescore", action="store_true",
+                    help="測り直さず、保存済みの refined_<地方>.parquet の門・スコアだけ付け直す（較正のあと）")
+    ap.add_argument("--set", action="append", default=[], help="設定の一時変更 a.b=値")
     args = ap.parse_args()
 
-    cfg = load_config(args.config, args.region)
-    if args.no_cross_dedup:
-        cfg["search_refine"]["cross_char_dedup"]["enabled"] = False
+    cfg = apply_overrides(load_config(args.config, args.region), args.set)
     dbg = debug_run_dir(cfg, "05_search_refine")
     shutil.copy2(rpath(args.config) if args.config else ROOT / "config.yaml", dbg / "config_used.yaml")
 
-    if not args.select_only:
+    if args.rescore:
+        rescore(args, cfg)
+    elif not args.select_only:
         refine_region(args, cfg)
     if not args.no_select:
         select_and_report(args, cfg, dbg)

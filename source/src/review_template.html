@@ -3,83 +3,654 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>実在道路ひらがな 目視選定</title>
+<title>実在道路フォント v2.0 — 候補目視選定</title>
 <style>
 :root {
-  --bg: #111316; --panel: #1a1d22; --line: #2a2f37; --text: #e6e8eb; --dim: #8b929c;
-  --ok: #3ccf7a; --hold: #f0b429; --none: #e5534b; --accent: #5ac8fa; --card: 230px;
+  --paper: #f4f2ec;
+  --surface: #ffffff;
+  --surface-sub: #faf8f4;
+  --map-bg: #1f2328;
+  --ink: #1b1a17;
+  --ink-2: #57534a;
+  --ink-3: #8a8478;
+  --rule: #ddd8cc;
+  --rule-strong: #2b2924;
+  --ok: #1b6a46;
+  --ok-bg: #edf7f1;
+  --ok-line: #8bc7a7;
+  --hold: #8f5f00;
+  --hold-bg: #fdf6e4;
+  --hold-line: #dfb962;
+  --none: #b33225;
+  --none-bg: #fceeed;
+  --none-line: #e29b94;
+  --link: #1f567d;
+  --card: 256px;
 }
 * { box-sizing: border-box; }
-body { margin: 0; background: var(--bg); color: var(--text);
-       font: 14px/1.5 "BIZ UDPGothic", "Yu Gothic UI", "Hiragino Sans", sans-serif; }
-header { position: sticky; top: 0; z-index: 10; background: rgba(17,19,22,.96); border-bottom: 1px solid var(--line);
-         padding: 8px 16px; backdrop-filter: blur(6px); }
-.row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; }
-h1 { font-size: 16px; margin: 0; font-weight: 700; }
-.count { color: var(--dim); }
-.count b { color: var(--text); }
-button, .btn { background: var(--panel); color: var(--text); border: 1px solid var(--line); border-radius: 6px;
-               padding: 4px 10px; font: inherit; cursor: pointer; }
-button:hover, .btn:hover { border-color: var(--accent); }
-label { color: var(--dim); white-space: nowrap; }
-label input { vertical-align: middle; }
-nav { display: flex; flex-wrap: wrap; gap: 3px; margin-top: 6px; }
-nav a { width: 28px; height: 28px; display: grid; place-items: center; text-decoration: none; color: var(--text);
-        border-radius: 5px; background: var(--panel); border: 1px solid var(--line); font-size: 15px; }
-nav a.ok { background: #173b28; border-color: var(--ok); }
-nav a.hold { background: #3d2f0c; border-color: var(--hold); }
-nav a.none { background: #3d1614; border-color: var(--none); }
-main { padding: 8px 16px 40px; }
-section { margin: 18px 0 28px; scroll-margin-top: 120px; }
-.chead { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; margin-bottom: 8px; }
-.big { font-size: 44px; line-height: 1; width: 56px; text-align: center; }
-.chead select, .chead input { background: var(--panel); color: var(--text); border: 1px solid var(--line);
-                              border-radius: 6px; padding: 4px 8px; font: inherit; }
-.chead input { width: 340px; }
-.picked { color: var(--dim); }
-.picked b { color: var(--ok); }
-.grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(var(--card), 1fr)); gap: 10px; }
-.card { background: var(--panel); border: 2px solid var(--line); border-radius: 8px; overflow: hidden; cursor: pointer;
-        position: relative; }
-.card:hover { border-color: #4a5260; }
-.card.sel { border-color: var(--ok); box-shadow: 0 0 0 2px rgba(60,207,122,.35); }
-.stack { position: relative; aspect-ratio: 1; background: #16181c; }
-.stack img { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
-.stack .nophoto { position: absolute; inset: 0; display: grid; place-items: end center; padding-bottom: 6px;
-                  color: #555c66; font-size: 11px; }
-.north { position: absolute; top: 6px; right: 6px; width: 24px; height: 24px; border-radius: 50%;
-         background: rgba(0,0,0,.55); display: grid; place-items: center; font-size: 10px; color: #fff; }
+html { scroll-behavior: smooth; }
+body {
+  margin: 0;
+  background: var(--paper);
+  color: var(--ink);
+  font: 13px/1.5 "BIZ UDPGothic", "Hiragino Kaku Gothic ProN", "Yu Gothic UI", "Meiryo", sans-serif;
+  font-variant-numeric: tabular-nums;
+  -webkit-font-smoothing: antialiased;
+}
+
+/* ── 上部バー（図録・見本帳トーン） ── */
+header {
+  position: sticky;
+  top: 0;
+  z-index: 20;
+  background: var(--surface);
+  border-bottom: 1px solid var(--rule);
+  padding: 10px 24px 10px;
+}
+.topbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 18px;
+}
+.brand {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+h1 {
+  font-size: 15px;
+  margin: 0;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  color: var(--ink);
+}
+.count {
+  font-size: 12.5px;
+  color: var(--ink-2);
+}
+.count b {
+  color: var(--ink);
+  font-weight: 700;
+}
+.controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+}
+label {
+  color: var(--ink-2);
+  font-size: 12px;
+  white-space: nowrap;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+}
+label input[type="checkbox"] {
+  accent-color: var(--ink);
+  margin: 0;
+}
+label input[type="range"] {
+  width: 68px;
+  accent-color: var(--ink);
+  vertical-align: middle;
+}
+button, .btn {
+  background: var(--surface);
+  color: var(--ink);
+  border: 1px solid #c9c3b6;
+  border-radius: 3px;
+  padding: 4px 10px;
+  font: 12px/1.2 inherit;
+  cursor: pointer;
+  transition: background .12s, border-color .12s;
+}
+button:hover, .btn:hover {
+  background: var(--paper);
+  border-color: var(--ink);
+}
+#export {
+  background: var(--ink);
+  color: #fff;
+  border-color: var(--ink);
+  font-weight: 700;
+}
+#export:hover {
+  background: #35332d;
+}
+
+/* ── タブ＆スケール帯フィルタ ── */
+.subbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 16px;
+  margin-top: 8px;
+  padding-top: 7px;
+  border-top: 1px solid #ece8de;
+}
+.tabs {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px;
+}
+.tab {
+  background: transparent;
+  border: none;
+  border-bottom: 2px solid transparent;
+  border-radius: 0;
+  padding: 4px 10px 5px;
+  color: var(--ink-2);
+  font-size: 12.5px;
+  font-weight: 500;
+}
+.tab:hover {
+  background: transparent;
+  color: var(--ink);
+  border-bottom-color: #c9c3b6;
+}
+.tab.active {
+  color: var(--ink);
+  font-weight: 700;
+  border-bottom-color: var(--ink);
+}
+.bands {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.bands-lbl {
+  font-size: 11.5px;
+  color: var(--ink-3);
+  margin-right: 2px;
+}
+.band-btn {
+  padding: 2px 8px;
+  font-size: 11.5px;
+  border-radius: 2px;
+  border-color: var(--rule);
+  color: var(--ink-2);
+}
+.band-btn.active {
+  background: var(--ink);
+  border-color: var(--ink);
+  color: #fff;
+}
+
+/* ── 五十音・文字インデックス ── */
+nav {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px;
+  margin-top: 8px;
+}
+nav a {
+  min-width: 26px;
+  height: 24px;
+  padding: 0 3px;
+  display: grid;
+  place-items: center;
+  text-decoration: none;
+  color: var(--ink);
+  border-radius: 2px;
+  background: var(--surface-sub);
+  border: 1px solid var(--rule);
+  font-size: 13px;
+  transition: border-color .1s, background .1s;
+}
+nav a:hover {
+  border-color: var(--ink);
+  background: var(--surface);
+}
+nav a.ok {
+  background: var(--ok-bg);
+  border-color: var(--ok-line);
+  color: var(--ok);
+  font-weight: 700;
+}
+nav a.hold {
+  background: var(--hold-bg);
+  border-color: var(--hold-line);
+  color: var(--hold);
+  font-weight: 700;
+}
+nav a.none {
+  background: var(--none-bg);
+  border-color: var(--none-line);
+  color: var(--none);
+  font-weight: 700;
+}
+nav a.fb-mark {
+  box-shadow: inset 0 -2px 0 #c98a00;
+}
+nav a.hidden {
+  display: none;
+}
+
+/* ── 本文（見本帳セクション） ── */
+main {
+  max-width: 1720px;
+  margin: 0 auto;
+  padding: 12px 24px 64px;
+}
+section {
+  margin: 26px 0 38px;
+  padding-top: 16px;
+  border-top: 1.5px solid var(--rule-strong);
+  scroll-margin-top: 178px;
+}
+section:first-child {
+  margin-top: 12px;
+}
+.chead {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 12px 20px;
+  flex-wrap: wrap;
+  margin-bottom: 14px;
+}
+.chead-left {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.big-wrap {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+.big {
+  font-size: 46px;
+  line-height: 1;
+  min-width: 52px;
+  text-align: center;
+  font-weight: 700;
+  color: var(--ink);
+}
+.char-sub {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 11px;
+  color: var(--ink-3);
+}
+.type-tag {
+  display: inline-block;
+  padding: 1px 5px;
+  border: 1px solid var(--rule);
+  border-radius: 2px;
+  background: var(--surface);
+  color: var(--ink-2);
+  font-size: 11px;
+}
+.type-tag.D {
+  border-color: #b7a98f;
+  background: #f0ebe0;
+  color: var(--ink);
+  font-weight: 700;
+}
+.comp-dots {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+.comp-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  display: inline-block;
+  border: 1px solid rgba(0,0,0,.22);
+}
+.chead select, .chead input {
+  background: var(--surface);
+  color: var(--ink);
+  border: 1px solid #ccc6b8;
+  border-radius: 3px;
+  padding: 5px 8px;
+  font: 12.5px inherit;
+}
+.chead input {
+  width: 280px;
+  border-width: 0 0 1px 0;
+  border-radius: 0;
+  background: transparent;
+  padding: 5px 4px;
+}
+.chead input:focus {
+  outline: none;
+  border-bottom-color: var(--ink);
+}
+.picked {
+  font-size: 12.5px;
+  color: var(--ink-2);
+}
+.picked b {
+  color: var(--ok);
+}
+
+/* ── 紛らわしい字の比較サムネイル ── */
+.rivals {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.rivals-lbl {
+  font-size: 11.5px;
+  color: var(--ink-3);
+}
+.rv-box {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  background: var(--surface);
+  border: 1px solid var(--rule);
+  border-radius: 3px;
+  padding: 3px 8px 3px 3px;
+  text-decoration: none;
+  color: var(--ink);
+}
+.rv-box:hover {
+  border-color: var(--ink);
+}
+.rv-thumb {
+  position: relative;
+  width: 46px;
+  height: 46px;
+  background: var(--map-bg);
+  border-radius: 2px;
+  overflow: hidden;
+  flex-shrink: 0;
+}
+.rv-thumb img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+.rv-info {
+  font-size: 11px;
+  line-height: 1.32;
+  color: var(--ink-2);
+}
+.rv-info b {
+  font-size: 13.5px;
+  color: var(--ink);
+}
+.rv-tag {
+  font-size: 10px;
+  padding: 0 4px;
+  border-radius: 2px;
+  background: #ece7dc;
+  color: var(--ink-2);
+  margin-left: 3px;
+}
+
+/* ── 候補カード ── */
+.grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(var(--card), 1fr));
+  gap: 12px;
+}
+.card {
+  background: var(--surface);
+  border: 1px solid var(--rule);
+  border-radius: 3px;
+  overflow: hidden;
+  cursor: pointer;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  transition: border-color .12s, transform .12s;
+}
+.card:hover {
+  border-color: #8c867a;
+}
+.card.fb {
+  background: #fffdf7;
+  border-color: #dfd0a8;
+}
+.card.sel {
+  border: 2px solid var(--ok);
+  background: var(--ok-bg);
+}
+.picked-stamp {
+  display: none;
+  position: absolute;
+  bottom: 6px;
+  left: 6px;
+  background: var(--ok);
+  color: #fff;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.1em;
+  padding: 1px 8px;
+  border-radius: 2px;
+  pointer-events: none;
+  z-index: 3;
+}
+.card.sel .picked-stamp {
+  display: inline-block;
+}
+
+.stack {
+  position: relative;
+  aspect-ratio: 1;
+  background: var(--map-bg);
+  overflow: hidden;
+}
+.stack img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+.stack .nophoto {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: end center;
+  padding-bottom: 6px;
+  color: #8c929b;
+  font-size: 10.5px;
+}
+.north {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  background: rgba(20, 22, 26, .62);
+  display: grid;
+  place-items: center;
+}
 .north svg { display: block; }
-.rank { position: absolute; top: 6px; left: 6px; background: rgba(0,0,0,.6); border-radius: 4px; padding: 0 6px;
-        font-size: 12px; }
-.star { position: absolute; bottom: 6px; right: 6px; background: rgba(0,0,0,.55); border: none; font-size: 15px;
-        padding: 1px 6px; color: #777; }
-.star.on { color: #ffd23f; }
-.meta { padding: 6px 8px 8px; font-size: 12px; color: var(--dim); }
-.meta .f1 { font-size: 15px; color: var(--text); font-weight: 700; }
-.meta a { color: var(--accent); text-decoration: none; }
-.bar { display: inline-block; height: 5px; border-radius: 3px; background: var(--accent); vertical-align: middle; }
-footer { color: var(--dim); font-size: 12px; padding: 16px; border-top: 1px solid var(--line); }
+
+.badges {
+  position: absolute;
+  top: 6px;
+  left: 6px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px;
+  max-width: calc(100% - 38px);
+}
+.bdg {
+  background: rgba(20, 22, 26, .74);
+  border-radius: 2px;
+  padding: 1px 5px;
+  font-size: 11px;
+  color: #f6f4ef;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+}
+.bdg.band-小 { background: rgba(48, 56, 66, .82); }
+.bdg.band-中 { background: rgba(31, 86, 125, .86); }
+.bdg.band-大 { background: rgba(94, 52, 118, .88); }
+.bdg.fb { background: rgba(154, 103, 0, .92); color: #fff; }
+.bdg.fun { background: rgba(112, 46, 84, .88); color: #fff; }
+.bdg.indep { background: rgba(27, 106, 70, .92); color: #fff; }
+
+.star {
+  position: absolute;
+  bottom: 6px;
+  right: 6px;
+  background: rgba(20, 22, 26, .58);
+  border: none;
+  border-radius: 2px;
+  font-size: 14px;
+  padding: 1px 6px;
+  color: #bbb;
+}
+.star:hover { background: rgba(20, 22, 26, .85); color: #fff; }
+.star.on { color: #f6c445; }
+
+/* ── カード下部の図録キャプション ── */
+.meta {
+  padding: 8px 10px 9px;
+  font-size: 11.5px;
+  color: var(--ink-2);
+  line-height: 1.48;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.m-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 6px;
+}
+.place {
+  color: var(--ink);
+  font-weight: 700;
+  font-size: 12.8px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.frame-m {
+  color: var(--ink);
+  font-weight: 700;
+  font-size: 12px;
+  white-space: nowrap;
+}
+.m-score {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 6px;
+  color: var(--ink-2);
+}
+.m-score b {
+  color: var(--ink);
+}
+.m-ctx {
+  font-size: 11px;
+  color: var(--ink-3);
+}
+.m-ctx .warn { color: var(--hold); font-weight: 700; }
+.m-ctx .bad { color: var(--none); font-weight: 700; }
+.m-ctx .good { color: var(--ok); font-weight: 700; }
+.m-foot {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 6px;
+  margin-top: 2px;
+  padding-top: 3px;
+  border-top: 1px solid #efece4;
+  font-size: 11px;
+  color: var(--ink-3);
+}
+.m-foot a {
+  color: var(--link);
+  text-decoration: none;
+  white-space: nowrap;
+}
+.m-foot a:hover {
+  text-decoration: underline;
+}
+.rtype {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+footer {
+  max-width: 1720px;
+  margin: 0 auto;
+  color: var(--ink-3);
+  font-size: 11.5px;
+  padding: 18px 24px 36px;
+  border-top: 1px solid var(--rule);
+  line-height: 1.7;
+}
 .hide-photo .ph, .hide-road .rd, .hide-glyph .gl { display: none; }
-.toast { position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%); background: #263040; padding: 8px 16px;
-         border-radius: 8px; opacity: 0; transition: opacity .3s; pointer-events: none; }
+.toast {
+  position: fixed;
+  bottom: 20px;
+  left: 50%;
+  transform: translateX(-50%);
+  background: var(--ink);
+  color: #fff;
+  padding: 8px 18px;
+  border-radius: 3px;
+  font-size: 12.5px;
+  opacity: 0;
+  transition: opacity .25s;
+  pointer-events: none;
+  z-index: 30;
+}
 .toast.show { opacity: 1; }
 </style>
 </head>
 <body>
 <header>
-  <div class="row">
-    <h1>実在道路ひらがな 目視選定</h1>
-    <span class="count" id="count"></span>
-    <label><input type="checkbox" id="lPhoto" checked> 航空写真</label>
-    <label><input type="checkbox" id="lRoad" checked> 道路</label>
-    <label><input type="checkbox" id="lGlyph" checked> 文字</label>
-    <label>道路の濃さ <input type="range" id="roadOp" min="0" max="100" value="85"></label>
-    <label>大きさ <input type="range" id="size" min="160" max="420" value="230"></label>
-    <label><input type="checkbox" id="onlyTodo"> 未決の文字だけ</label>
-    <button id="fill1" title="まだ何も選んでいない文字に 1 位を仮に入れる">未選定を1位で埋める</button>
-    <button id="export">選定結果を書き出す</button>
-    <label class="btn">読み込む<input type="file" id="import" accept=".json" hidden></label>
+  <div class="topbar">
+    <div class="brand">
+      <h1>実在道路フォント v2.0 — 候補目視選定</h1>
+      <span class="count" id="count"></span>
+    </div>
+    <div class="controls">
+      <label><input type="checkbox" id="lPhoto" checked>航空写真</label>
+      <label><input type="checkbox" id="lRoad" checked>道路</label>
+      <label><input type="checkbox" id="lGlyph" checked>中心線</label>
+      <label>道路濃さ<input type="range" id="roadOp" min="0" max="100" value="85"></label>
+      <label>大きさ<input type="range" id="size" min="185" max="420" value="256"></label>
+      <label><input type="checkbox" id="onlyTodo">未決のみ</label>
+      <button id="fill1" title="まだ何も選んでいない文字に 1 位を仮に入れる">未選定を1位で埋める</button>
+      <label class="btn">読み込む<input type="file" id="import" accept=".json" hidden></label>
+      <button id="export">選定結果を書き出す</button>
+    </div>
+  </div>
+  <div class="subbar">
+    <div class="tabs" id="tabs">
+      <button class="tab active" data-tab="all">すべて</button>
+      <button class="tab" data-tab="katakana">カタカナ</button>
+      <button class="tab" data-tab="digits">数字</button>
+      <button class="tab" data-tab="symbols">記号・゛゜</button>
+      <button class="tab" data-tab="fun">面白枠</button>
+      <button class="tab" data-tab="fallback">準候補あり</button>
+    </div>
+    <div class="bands">
+      <span class="bands-lbl">スケール帯</span>
+      <button class="band-btn active" data-band="all">すべて</button>
+      <button class="band-btn" data-band="小">小 &lt;400m</button>
+      <button class="band-btn" data-band="中">中 400–1200m</button>
+      <button class="band-btn" data-band="大">大 ≥1200m</button>
+    </div>
   </div>
   <nav id="nav"></nav>
 </header>
@@ -88,11 +659,17 @@ footer { color: var(--dim); font-size: 12px; padding: 16px; border-top: 1px soli
 <div class="toast" id="toast"></div>
 <script>
 const DATA = /*__DATA__*/null;
-const KEY = "jrf-review:" + DATA.run_id;
+const KEY = "jrf-v2-review:" + DATA.run_id;
 let S = JSON.parse(localStorage.getItem(KEY) || "null") || { chars: {}, failures: {} };
+let activeTab = "all";
+let activeBand = "all";
+const funSort = {};
+const byChar = Object.fromEntries(DATA.chars.map(g => [g.char, g]));
+
 const save = () => { localStorage.setItem(KEY, JSON.stringify(S)); refresh(); };
 const $ = (s, el = document) => el.querySelector(s);
-const pct = v => Math.round(v * 100) + "%";
+const pct = v => v == null ? "—" : Math.round(v * 100) + "%";
+const num = (v, d = 2) => v == null ? "—" : Number(v).toFixed(d);
 const st = ch => S.chars[ch] || (S.chars[ch] = { id: null, status: "", note: "" });
 function toast(t) { const e = $("#toast"); e.textContent = t; e.classList.add("show"); setTimeout(() => e.classList.remove("show"), 1800); }
 
@@ -104,75 +681,232 @@ function stateOf(ch) {
   return s.id ? "ok" : "";
 }
 
+function inTab(g) {
+  if (activeTab === "all") return true;
+  if (activeTab === "katakana") return g.group === "katakana";
+  if (activeTab === "digits") return g.group === "digits";
+  if (activeTab === "symbols") return g.group === "symbols" || g.group === "marks";
+  if (activeTab === "fun") return g.type === "D";
+  if (activeTab === "fallback") return g.has_fallback;
+  return true;
+}
+
+function fmtDist(m) {
+  if (m == null) return "—";
+  return m >= 1000 ? (m / 1000).toFixed(2).replace(/\.?0+$/, "") + "km" : Math.round(m) + "m";
+}
+
+function renderCardHtml(g, c) {
+  const isFb = c.tier === "fallback";
+  const isFun = c.route === "04c";
+  const band = c.band || "";
+  const badges = [
+    `<span class="bdg">#${c.rank}</span>`,
+    band ? `<span class="bdg band-${band}">${band}</span>` : "",
+    isFb ? `<span class="bdg fb">準</span>` : "",
+    c.pass === "fun_frame_m" ? `<span class="bdg fun">最長</span>` : "",
+    c.pass === "fun_isolation" ? `<span class="bdg fun">最孤立</span>` : "",
+    c.pass === "indep_dot" ? `<span class="bdg indep">別路線点</span>` : "",
+  ].filter(Boolean).join("");
+
+  const gridCls = (c.grid != null && c.grid >= 0.6) ? "warn" : "";
+  const rMarginCls = (c.rival_margin != null && c.rival_margin < 0) ? "bad"
+                   : (c.rival_margin != null && c.rival_margin >= 0.2) ? "good" : "";
+  const rivalTxt = c.rival
+    ? `似:${c.rival} <span class="${rMarginCls}">${c.rival_margin >= 0 ? "+" : ""}${num(c.rival_margin, 2)}</span>`
+    : "";
+
+  const scoreLine = isFun
+    ? `<span>孤立 <b>${num(c.isolation, 2)}</b> · 迫力 ${num(c.impact, 2)}</span><span>機械${c.machine_rank}位</span>`
+    : `<span>形 <b>${pct(c.shape)}</b> · 線${pct(c.coverage)} / 余計${pct(c.precision != null ? 1 - c.precision : null)}</span><span>機械${c.machine_rank}位</span>`;
+
+  const ctxParts = [
+    c.grid != null ? `格子<span class="${gridCls}">${num(c.grid, 2)}</span>` : "",
+    c.ring_lines != null ? `周辺${num(c.ring_lines, 1)}本` : "",
+    c.uniqueness != null ? `一意${num(c.uniqueness, 2)}` : "",
+    rivalTxt,
+  ].filter(Boolean).join(" · ");
+
+  const placeTxt = `${c.prefecture || ""}${c.municipality || "（行政界外）"}`;
+  const footLeft = [c.pass === "orig_04a" ? "旧04a" : (c.route || ""), `${c.angle_deg > 0 ? "+" : ""}${Math.round(c.angle_deg)}°`, c.road_types || ""].filter(Boolean).join(" · ");
+
+  return `
+    <div class="stack">
+      ${c.photo ? `<img class="ph" loading="lazy" src="img/${c.stem}_photo.jpg">`
+                : `<div class="nophoto ph">航空写真なし（--photos で取得）</div>`}
+      <img class="rd" loading="lazy" src="img/${c.stem}_road.png">
+      <img class="gl" loading="lazy" src="img/${c.stem}_glyph.png">
+      <div class="badges">${badges}</div>
+      <span class="picked-stamp">採用</span>
+      <div class="north" title="北の向き（${c.angle_deg > 0 ? "+" : ""}${Math.round(c.angle_deg)}°）">
+        <svg viewBox="-12 -12 24 24" width="22" height="22" style="transform:rotate(${c.angle_deg}deg)">
+          <path d="M0,-8.5 L4,3.5 L0,1 L-4,3.5 Z" fill="#fff"/>
+          <text x="0" y="10" font-size="5.5" text-anchor="middle" fill="#e5e5e5">N</text>
+        </svg>
+      </div>
+      <button class="star" title="面白い誤爆として動画素材に退避する印">★</button>
+    </div>
+    <div class="meta">
+      <div class="m-head">
+        <span class="place" title="${placeTxt}">${placeTxt}</span>
+        <span class="frame-m">枠 ${fmtDist(c.frame_m)}</span>
+      </div>
+      <div class="m-score">${scoreLine}</div>
+      <div class="m-ctx">${ctxParts}</div>
+      <div class="m-foot">
+        <span class="rtype" title="${footLeft}">${footLeft}</span>
+        <a href="${c.gsi}" target="_blank" rel="noopener">地理院地図 ↗</a>
+      </div>
+    </div>`;
+}
+
+function buildSectionGrid(sec, g) {
+  const grid = $(".grid", sec);
+  grid.innerHTML = "";
+  let list = [...g.cands];
+  if (g.type === "D") {
+    const mode = funSort[g.char] || "rank";
+    if (mode === "longest") list.sort((a, b) => (b.frame_m || 0) - (a.frame_m || 0));
+    else if (mode === "isolated") list.sort((a, b) => (b.isolation || 0) - (a.isolation || 0));
+  }
+  for (const c of list) {
+    const card = document.createElement("div");
+    card.className = "card" + (c.tier === "fallback" ? " fb" : "");
+    card.dataset.id = c.id;
+    card.dataset.band = c.band || "";
+    card.innerHTML = renderCardHtml(g, c);
+    card.addEventListener("click", e => {
+      if (e.target.closest("a")) return;
+      if (e.target.closest(".star")) {
+        if (S.failures[c.id]) delete S.failures[c.id];
+        else S.failures[c.id] = { char: g.char, rank: c.rank, note: "" };
+        return save();
+      }
+      const s = st(g.char);
+      s.id = s.id === c.id ? null : c.id;
+      if (s.id && s.status === "none") s.status = "";
+      save();
+    });
+    grid.appendChild(card);
+  }
+}
+
+function renderRivalsHtml(g) {
+  if (!g.rivals || !g.rivals.length) return "";
+  const boxes = g.rivals.map(rv => {
+    if (rv.set === "v2") {
+      const rg = byChar[rv.char];
+      if (!rg || !rg.cands.length) return "";
+      const pickedId = (S.chars[rv.char] || {}).id;
+      const rc = (pickedId && rg.cands.find(x => x.id === pickedId)) || rg.cands[0];
+      const tag = rv.same_shape ? `<span class="rv-tag">同形</span>` : "";
+      const pickedTag = pickedId ? `<span style="color:var(--ok);font-weight:700">採用中</span>` : `#1`;
+      return `<a class="rv-box" href="#c${rg.index}" title="「${rv.char}」へ移動して比較">
+        <div class="rv-thumb">
+          ${rc.photo ? `<img class="ph" loading="lazy" src="img/${rc.stem}_photo.jpg">` : ""}
+          <img class="rd" loading="lazy" src="img/${rc.stem}_road.png">
+          <img class="gl" loading="lazy" src="img/${rc.stem}_glyph.png">
+        </div>
+        <div class="rv-info"><b>${rv.char}</b>${tag}<br>${pickedTag} ${fmtDist(rc.frame_m)}<br>${rc.prefecture || ""}</div>
+      </a>`;
+    } else {
+      return `<div class="rv-box" title="v1 固定のひらがな「${rv.char}」（${rv.place}・${rv.frame_m}m）">
+        <div class="rv-thumb">
+          <img class="rd" loading="lazy" src="img/${rv.stem}_road.png">
+          <img class="gl" loading="lazy" src="img/${rv.stem}_glyph.png">
+        </div>
+        <div class="rv-info"><b>${rv.char}</b><span class="rv-tag">v1固定</span><br>${fmtDist(rv.frame_m)}<br>${rv.place}</div>
+      </div>`;
+    }
+  }).filter(Boolean).join("");
+  return boxes ? `<span class="rivals-lbl">比較：</span>${boxes}` : "";
+}
+
 function build() {
+  const counts = {
+    all: DATA.chars.length,
+    katakana: DATA.chars.filter(g => g.group === "katakana").length,
+    digits: DATA.chars.filter(g => g.group === "digits").length,
+    symbols: DATA.chars.filter(g => g.group === "symbols" || g.group === "marks").length,
+    fun: DATA.chars.filter(g => g.type === "D").length,
+    fallback: DATA.chars.filter(g => g.has_fallback).length,
+  };
+  document.querySelectorAll(".tab").forEach(btn => {
+    const k = btn.dataset.tab;
+    btn.textContent = btn.textContent.replace(/\s*\d+$/, "") + ` ${counts[k]}`;
+  });
+
   const nav = $("#nav"), main = $("#main");
   for (const g of DATA.chars) {
     const a = document.createElement("a");
-    a.href = "#c" + g.index; a.textContent = g.char; a.dataset.ch = g.char; nav.appendChild(a);
+    a.href = "#c" + g.index; a.textContent = g.char; a.dataset.ch = g.char;
+    if (g.has_fallback) a.title = "準候補を含む文字";
+    nav.appendChild(a);
+
+    const compDots = g.n_comp > 1
+      ? `<span class="comp-dots" title="部品ごとに中心線を色分けしています">部品${g.n_comp} `
+        + Array.from({ length: g.n_comp }, (_, i) =>
+            `<span class="comp-dot" style="background:${DATA.comp_colors[i % DATA.comp_colors.length]}"></span>`).join("")
+        + `</span>`
+      : `<span>単一部品</span>`;
+    const funSortUi = g.type === "D"
+      ? `<select class="fun-sort" title="面白枠の並び替え">
+           <option value="rank">並び：選定順</option>
+           <option value="longest">並び：最長順</option>
+           <option value="isolated">並び：孤立度順</option>
+         </select>`
+      : "";
 
     const sec = document.createElement("section");
     sec.id = "c" + g.index; sec.dataset.ch = g.char;
     sec.innerHTML = `
       <div class="chead">
-        <div class="big">${g.char}</div>
-        <select data-k="status">
-          <option value="">採用（候補をクリック）</option>
-          <option value="hold">保留（あとで再検討）</option>
-          <option value="none">該当なし（再探索が必要）</option>
-        </select>
-        <input data-k="note" placeholder="メモ（動画で話したいこと・気になる点）">
-        <span class="picked"></span>
+        <div class="chead-left">
+          <div class="big-wrap">
+            <div class="big">${g.char}</div>
+            <div class="char-sub">
+              <span class="type-tag ${g.type}">型 ${g.type}</span>
+              ${compDots}
+            </div>
+          </div>
+          <select data-k="status">
+            <option value="">採用（候補をクリック）</option>
+            <option value="hold">保留（あとで再検討）</option>
+            <option value="none">該当なし（再探索）</option>
+          </select>
+          ${funSortUi}
+          <input data-k="note" placeholder="メモ（動画で触れたい点・気になる箇所）">
+          <span class="picked"></span>
+        </div>
+        <div class="rivals"></div>
       </div>
       <div class="grid"></div>`;
-    const grid = $(".grid", sec);
-    for (const c of g.cands) {
-      const card = document.createElement("div");
-      card.className = "card"; card.dataset.id = c.id;
-      const lenKm = c.road_length_m >= 1000 ? (c.road_length_m / 1000).toFixed(1) + "km" : Math.round(c.road_length_m) + "m";
-      card.innerHTML = `
-        <div class="stack">
-          ${c.photo ? `<img class="ph" loading="lazy" src="img/${c.stem}_photo.jpg">`
-                    : `<div class="nophoto ph">航空写真なし（--photos で取得）</div>`}
-          <img class="rd" loading="lazy" src="img/${c.stem}_road.png">
-          <img class="gl" loading="lazy" src="img/${c.stem}_glyph.png">
-          <div class="rank">#${c.rank}</div>
-          <div class="north" title="北の向き"><svg viewBox="-12 -12 24 24" width="24" height="24"
-            style="transform:rotate(${c.angle_deg}deg)"><path d="M0,-9 L5,4 L0,1 L-5,4 Z" fill="#fff"/>
-            <text x="0" y="10.5" font-size="6" text-anchor="middle" fill="#fff">N</text></svg></div>
-          <button class="star" title="面白い誤爆として動画素材に退避する印">★</button>
-        </div>
-        <div class="meta">
-          <span class="f1">一致 ${pct(c.f1)}</span>
-          <span class="bar" style="width:${Math.round(c.coverage * 50)}px" title="線の再現 ${pct(c.coverage)}"></span>
-          線${pct(c.coverage)} / 余計${pct(1 - c.precision)}<br>
-          ${c.prefecture}${c.municipality}<br>
-          枠 ${Math.round(c.frame_m)}m・${c.angle_deg > 0 ? "+" : ""}${c.angle_deg}°・道路 ${lenKm}
-          ・<a href="${c.gsi}" target="_blank" rel="noopener">地理院地図</a>
-        </div>`;
-      card.addEventListener("click", e => {
-        if (e.target.closest("a")) return;
-        if (e.target.closest(".star")) {
-          if (S.failures[c.id]) delete S.failures[c.id];
-          else S.failures[c.id] = { char: g.char, rank: c.rank, note: "" };
-          return save();
-        }
-        const s = st(g.char);
-        s.id = s.id === c.id ? null : c.id;
-        if (s.id && s.status === "none") s.status = "";
-        save();
-      });
-      grid.appendChild(card);
-    }
+
+    buildSectionGrid(sec, g);
     sec.querySelectorAll("[data-k]").forEach(el => el.addEventListener("change", () => {
       st(g.char)[el.dataset.k] = el.value; save();
     }));
+    const fsEl = $(".fun-sort", sec);
+    if (fsEl) {
+      fsEl.addEventListener("change", () => {
+        funSort[g.char] = fsEl.value;
+        buildSectionGrid(sec, g);
+        applyRoadOp();
+        refresh();
+      });
+    }
     main.appendChild(sec);
   }
+
   $("#footer").innerHTML = `${DATA.footer}<br>
-    航空写真：国土地理院 地理院タイル（全国最新写真（シームレス））を回転・切り抜き・道路線を重ねて加工 /
-    道路：© OpenStreetMap contributors (ODbL) / 地名：国土数値情報（行政区域データ）を加工<br>
-    探索 run ${DATA.run_id}・ページ作成 ${DATA.built}・対象地方 ${DATA.regions.join(", ")}<br>
-    画像はどれも「文字が正立する向き」に回してあります（右上の ▲ が北）。赤い点＝お手本の文字の中心線、水色＝実在の道路、橙の枠＝1文字の枠。`;
+    航空写真：国土地理院 地理院タイル（全国最新写真（シームレス））を回転・切り抜き・道路線を重ねて加工 ／
+    道路：© OpenStreetMap contributors (ODbL) ／ 地名：国土数値情報（行政区域データ）を加工<br>
+    JitsuzaiRoad v${DATA.version} ・ 探索 run ${DATA.run_id} ・ 生成 ${DATA.built} ・ 対象地方 ${DATA.regions.join(", ")}`;
+}
+
+function applyRoadOp() {
+  const v = $("#roadOp").value / 100;
+  document.querySelectorAll(".rd").forEach(i => i.style.opacity = v);
 }
 
 function refresh() {
@@ -181,26 +915,39 @@ function refresh() {
   for (const g of DATA.chars) {
     const s = S.chars[g.char] || {}, k = stateOf(g.char);
     ok += k === "ok"; hold += k === "hold"; none += k === "none";
-    $(`nav a[data-ch="${g.char}"]`).className = k;
+    const visTab = inTab(g);
+    const navA = $(`nav a[data-ch="${g.char}"]`);
+    navA.className = [k, g.has_fallback ? "fb-mark" : "", visTab ? "" : "hidden"].filter(Boolean).join(" ");
+
     const sec = $(`section[data-ch="${g.char}"]`);
-    sec.style.display = onlyTodo && k === "ok" ? "none" : "";
-    $("select", sec).value = s.status || "";
+    sec.style.display = (!visTab || (onlyTodo && k === "ok")) ? "none" : "";
+    $("select[data-k=status]", sec).value = s.status || "";
     $("input[data-k=note]", sec).value = s.note || "";
+    $(".rivals", sec).innerHTML = renderRivalsHtml(g);
+
     let picked = "";
     sec.querySelectorAll(".card").forEach(card => {
       const on = card.dataset.id === s.id;
       card.classList.toggle("sel", on);
+      const bandOk = activeBand === "all" || card.dataset.band === activeBand || on;
+      card.style.display = bandOk ? "" : "none";
       $(".star", card).classList.toggle("on", !!S.failures[card.dataset.id]);
-      if (on) { const c = g.cands.find(x => x.id === s.id); picked = `採用：<b>#${c.rank} ${c.prefecture}${c.municipality}（一致${pct(c.f1)}）</b>`; }
+      if (on) {
+        const c = g.cands.find(x => x.id === s.id);
+        if (c) {
+          picked = `採用：<b>#${c.rank}${c.tier === "fallback" ? "準" : ""} ${c.prefecture || ""}${c.municipality || ""}（枠 ${fmtDist(c.frame_m)}）</b>`;
+        }
+      }
     });
     $(".picked", sec).innerHTML = picked;
   }
+  applyRoadOp();
   const nf = Object.keys(S.failures).length;
-  $("#count").innerHTML = `採用 <b>${ok}</b>/${DATA.chars.length}・保留 <b>${hold}</b>・該当なし <b>${none}</b>・★ <b>${nf}</b>`;
+  $("#count").innerHTML = `採用 <b>${ok}</b>/${DATA.chars.length} ・ 保留 <b>${hold}</b> ・ 該当なし <b>${none}</b> ・ ★ <b>${nf}</b>`;
 }
 
 function exportJson() {
-  const out = { run_id: DATA.run_id, exported_at: new Date().toISOString(), chars: S.chars,
+  const out = { run_id: DATA.run_id, version: DATA.version, exported_at: new Date().toISOString(), chars: S.chars,
                 failures: Object.entries(S.failures).map(([id, f]) => ({ id, ...f })) };
   const a = document.createElement("a");
   a.href = URL.createObjectURL(new Blob([JSON.stringify(out, null, 2)], { type: "application/json" }));
@@ -212,13 +959,26 @@ function bindToolbar() {
   const body = document.body;
   [["lPhoto", "hide-photo"], ["lRoad", "hide-road"], ["lGlyph", "hide-glyph"]].forEach(([id, cls]) =>
     $("#" + id).addEventListener("change", e => body.classList.toggle(cls, !e.target.checked)));
-  const op = () => document.querySelectorAll(".rd").forEach(i => i.style.opacity = $("#roadOp").value / 100);
-  $("#roadOp").addEventListener("input", op); op();
+  $("#roadOp").addEventListener("input", applyRoadOp);
   $("#size").addEventListener("input", e => document.documentElement.style.setProperty("--card", e.target.value + "px"));
   $("#onlyTodo").addEventListener("change", refresh);
+  document.querySelectorAll(".tab").forEach(btn => btn.addEventListener("click", () => {
+    activeTab = btn.dataset.tab;
+    document.querySelectorAll(".tab").forEach(b => b.classList.toggle("active", b === btn));
+    refresh();
+  }));
+  document.querySelectorAll(".band-btn").forEach(btn => btn.addEventListener("click", () => {
+    activeBand = btn.dataset.band;
+    document.querySelectorAll(".band-btn").forEach(b => b.classList.toggle("active", b === btn));
+    refresh();
+  }));
   $("#fill1").addEventListener("click", () => {
     let n = 0;
-    for (const g of DATA.chars) { const s = st(g.char); if (!s.id && !s.status) { s.id = g.cands[0].id; n++; } }
+    for (const g of DATA.chars) {
+      if (!g.cands.length) continue;
+      const s = st(g.char);
+      if (!s.id && !s.status) { s.id = g.cands[0].id; n++; }
+    }
     save(); toast(`${n} 文字に 1 位を入れました`);
   });
   $("#export").addEventListener("click", exportJson);

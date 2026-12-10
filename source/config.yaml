@@ -26,9 +26,30 @@ data:
   tiles_dir: data/tiles
   crs: null                   # regions.<地方>.crs から自動設定
 
+# 文字セット（v2）。スクリプトからは common.charset(cfg) 経由で使う。
+# 探索する字 = katakana + digits + symbols + marks（この順が並び順・ファイル番号 NN になる）。
+# chars.base は load_config がこの探索対象から自動で作る（v1 由来のスクリプトとの互換用）。
 chars:
-  base: "あいうえおかきくけこさしすせそたちつてとなにぬねのはひふへほまみむめもやゆよらりるれろわをん"
-  mvp_subset: "あいうくこしつてのへ"   # Phase 1 の動作確認用（null で全46文字）
+  katakana: "アイウエオカキクケコサシスセソタチツテトナニヌネノハヒフヘホマミムメモヤユヨラリルレロワヲン"
+  digits: "０１２３４５６７８９"          # 探索・テンプレートは全角の字形で行い、ASCII の 0〜9 にも割り当てる
+  symbols: "ー・！？、。「」（）￥％＠＋"
+  marks: "゛゜"                          # 濁点・半濁点（カタカナの濁音と、単独の ゛ ゜ に使う）
+  mvp_subset: "シツソンロ０６８９ーヘ＋"   # 試験用（部品型・輪型・極端に単純・紛らわしい組）
+  v1_base: "あいうえおかきくけこさしすせそたちつてとなにぬねのはひふへほまみむめもやゆよらりるれろわをん"
+  # v0.1 の .ttf から輪郭をそのまま取り込む字（ひらがなの基本・小書き・濁音・半濁音・ゔ。2026-12-08 決定）
+  # 、。゛゜ は v2 で新しく探したものに置き換えるので含めない
+  frozen_v1:
+    ttf: reference/v1/JitsuzaiRoad-Regular-v0.1.ttf
+    ranges: [[0x3041, 0x3096]]
+  small_kana: {chars: "ァィゥェォッャュョヮヵヶ", from: "アイウエオツヤユヨワカケ"}
+  # 半角（ASCII）への割り当て。値は全角の探索字。全角の道路の形を縦横同じ比率で縮めて作る
+  ascii:
+    map: {"0": "０", "1": "１", "2": "２", "3": "３", "4": "４", "5": "５", "6": "６", "7": "７", "8": "８", "9": "９",
+          "!": "！", "?": "？", "%": "％", "@": "＠", "+": "＋", "(": "（", ")": "）", "¥": "￥"}
+    advance: 550                         # 0.55 em
+    advance_wide: {"%": 600, "@": 600}
+  fullwidth_advance: 1000
+  space_advance: 500                     # U+0020（全角スペース U+3000 は fullwidth_advance）
 
 # ---------------- 01_filter_osm.py ----------------
 osm_filter:
@@ -56,10 +77,50 @@ osm_filter:
     access: ["private", "no"]
     tunnel: ["yes", "building_passage"]   # 空撮で見えないため
     highway: [construction, proposed, abandoned, platform]
-  min_component_length_m: 80  # 孤立した短い断片を除去
   simplify_tolerance_m: 1.0
-  # 同一道路の上下線（並走2本線）を1本に寄せるか（ラスタ時の線幅で吸収するなら false）
-  merge_dual_carriageway: false
+  # ---- v2：道は消さずに印（noise 列）を付ける。どの印を除外するかは road_use で選ぶ（決定 9：中〜やや強め）
+  # v1 と同じタグ除外（上の exclude_tags・service_exclude）だけは、従来どおり読み込み時に捨てる
+  small_component_m: 80       # 総延長がこれ未満の孤立した成分 → noise=small_component（v1 は削除していた）
+  areas:                      # 面の中にある道に印を付ける（pbf をもう 1 回読む）
+    parking:    {amenity: [parking]}
+    retail:     {landuse: [retail, commercial]}
+    industrial: {landuse: [industrial]}
+    campus:     {amenity: [university, college, school]}
+    golf:       {leisure: [golf_course]}
+    park:       {leisure: [park]}
+  noise_rules:
+    parking_area: {highway: [service], area: parking}              # 駐車場の面の中の service 道（タグ無しの通路）
+    retail_service: {highway: [service], service: null, area: retail}   # 商業地の中のタグ無し service 道
+  service_mesh:               # service 道だけでできた、輪の多い小さな網（構内道路・タグ無し駐車場）
+    min_cycles: 3             # 輪の数（辺 − 頂点 + 1）がこれ以上
+    max_length_m: 4000        # 総延長がこれ以下
+    min_edges: 10             # 辺の数がこれ以上（少ない辺の輪＝周回路・らせんなどの珍しい道は残す）
+    max_mean_edge_m: 60       # 辺の平均の長さがこれ以下（駐車場・構内の細かい網）
+  keep_always:                # 構造の印（service_mesh・small_component）を付けない道
+    highway: [motorway_link, trunk_link, primary_link, secondary_link, tertiary_link]
+    junction: [roundabout, circular]
+  # 上下線（並走 2 本線）を 1 本にまとめた形 geom_merged（探索・評価用。写真に描く線は元の形）
+  dual_carriageway:
+    highway: [motorway, trunk, primary, secondary, tertiary]
+    oneway_only: true
+    max_gap_m: 40             # 2 本の間隔の上限
+    min_gap_m: 3
+    min_opposite_deg: 150     # 向きがほぼ逆（150° 以上）のときだけ組にする
+    segmentize_m: 15          # 組を探す前に頂点をこの間隔で足す
+
+# ---------------- 01b_extract_parts.py ----------------
+parts_extract:
+  out_dir: data/parts
+  purposes: [search, simple]   # 道路集合ごとに部品を作る（search＝04a・04b・03 の交差点と同じ、simple＝04c と同じ）
+  face_max_perimeter_m: 2500  # これより大きい面は保存しない（IC のランプの輪は周 1〜2 km）
+  face_tile_m: 3000           # polygonize をこの大きさのタイルごとに行う
+
+# 探索・評価・フォント化で道路を読むときの共通の決まり（common.read_roads）
+road_use:
+  exclude_noise: [parking_area, retail_service, service_mesh, small_component]
+  exclude_noise_simple: [parking_area]   # 面白枠（04c）は珍しい道を落とさないよう、駐車場だけ除外
+  use_merged: true            # 上下線をまとめた形を使う
+  stub_ignore_frac: 0.03      # 精密評価の precision で、枠幅のこの割合より短い行き止まり枝は数えない
 
 # ---------------- 02_make_templates.py ----------------
 templates:
@@ -84,30 +145,105 @@ templates:
   rotations:
     coarse_step_deg: 15       # 24 方向
     max_abs_deg: 180          # 回転の許容範囲（±45 に絞ると「読める向き」のみ）
+  # ---- v2 ----
+  # 探索枠に対する字の大きさ（インク長辺の比率）を型ごとに。B（離れた部品）は余白を広げ、部品をつなぐ道が枠外へ抜けやすくする。
+  # v1 ひらがな（較正用）は v1 の探索結果と比べられるよう glyph_fill_ratio のまま。
+  fill_by_type: {A: 0.80, B: 0.70, C: 0.80, D: 0.80}
+  v1_suffix: _v1              # 較正用ひらがなのバンクは <書体>_v1.npz / _v1_skeleton.json
+  v1_reference_dir: reference/v1/templates   # v1 のバンク（回帰チェック：ひらがなは完全一致するはず）
+  classify:                   # 型の自動分類（02 の型一覧画像で確認し、違うものは type_override で直す）
+    feature_font: 0           # 分類に使う書体（fonts の番号。粗探索の書体と同じ BIZ UD）
+    ring_rect_fill_max: 0.90  # 穴が外接長方形を埋める割合がこれ以下なら丸い穴＝「輪」（楕円 0.785・０ 0.82・ロ 1.0）
+    ring_convexity_min: 0.95  # かつ穴が凸（あ・ぬ の入り組んだ穴は輪にしない）
+    min_hole_frac: 0.002      # インク長辺² に対してこれより小さい穴は無視
+    dot_len_rel: 0.25         # 中心線の長さが字の長辺のこの割合未満の部品は「点」
+    tiny_long_em: 0.36        # インク長辺が em のこの割合以下の字は極端に単純（D）
+    dp_tol_rel: 0.04          # 中心線を折れ線に直す許容誤差（字の長辺比）
+    flag_ratio_max: 0.30      # 2 画の短い方がこれ以下なら「旗」付きの 1 画（1 など）とみなす
+    tiny_spur_prune_ratio: 1.6   # 極端に小さい字（拡大すると線が太い塊になる）は中心線のヒゲを強めに刈る
+    blob_max_aspect: 1.6      # 極端に小さい字のうち、穴の無い丸っこい塊（・）は
+    dot_ring_frac: 0.5        # 直径 = インク長辺 × この値の小さな輪を中心線にする（道路ではロータリー・小さな輪）
+  type_override: {ア: A, ヘ: A}   # ア は BIZ UD で 2 部品に分かれるが隙間が狭い。ヘ は設計表どおり 04a で探す（simple の印は残る）
+  symmetry_tol: 0.025         # 自分自身を回して中心線の平均距離（長辺=1）がこれ未満なら対称
+  confusion:                  # 紛らわしい字の表（v2 72 字 + v1 ひらがな 46 字の全ペア × 全回転）
+    res_px: 128               # 距離変換の格子（長辺 1 を約 85px）
+    n_points: 400             # 1 字あたりの照合点
+    top_k: 8                  # 字ごとに残す紛らわしい相手の数
+    refine_deg: 7             # 最良の 15° 刻みの角度から ±この範囲を 1° 刻みで詰める
+    same_shape_tol: 0.025     # 平均距離がこれ未満、かつ
+    same_shape_q95: 0.045     # ずれの大きい点（95%）もこれ未満なら「同じ形」（6/9・ヘ/へ）。マージン判定から外し、地点の重複除外で扱う
+    force_pairs: [シツ, ソン, ロコ, ロ０, ー１, ヘへ, リり, カか, ６９, ニこ, ７ク]   # 字の表に無い字を含む組は飛ばす
+    sheet_pairs: 48           # 画像に並べる組の数
+  placement:                  # フォント上の字の大きさ・位置（07 が使う。値は templates_meta.json に書く）
+    # v1 は「参照書体のインク長辺 → 800 単位・枠の中央」で全ひらがなを置いた。v2 は参照書体の
+    # ひらがな（中央値）を 800 に合わせる倍率で、各字の参照書体での大きさ・位置をそのまま縮める
+    anchor_long: 800
+    center: [500, 380]        # v1 の枠の中心（ascent 880 − 500）
+    center_groups: [katakana] # カタカナは v1 のひらがなと同じく枠の中央に置く（数字・記号は参照書体の位置）
 
 # ---------------- 03_rasterize_tiles.py ----------------
 raster:
   # 1文字枠のメートル幅。03 は粗探索解像度 m/px = frame_m / coarse_size_px で保存する
   # （精密探索 05 は候補周辺だけベクタから描き直すので、全域の高解像度タイルは作らない）
-  frame_widths_m: [200, 320, 500, 800, 1250, 2000]
+  frame_widths_m: [200, 320, 500, 800, 1250, 2000, 3000, 5000, 8000]   # v2: 3・5・8 km は輪（C）の大きい枠用（search_coarse.frames_by_type）
+  # 道路は read_roads(purpose="search")：ノイズの印の道（駐車場・商業地・私道網・切れ端）を除き、上下線は中心線にまとめた形。
+  # 文脈マップ（context）も同じタイルと、同じ道路集合で数え直した交差点から作る（junctions.npz）
   line_width_px: 2            # 精密解像度（size_px）での道路線幅。粗解像度では比例縮小（最小1px）
   tile_px: 2048
-  overlap_px: 64              # >= coarse_size_px（タイル境界をまたぐ文字を取りこぼさない）
+  overlap_px: 128             # v2: 文脈の周辺（枠の 2.5 倍）がタイルの中に収まるよう v1 の 64 から広げた。
+                              # 04a は各タイルの「芯」（隣のタイルと重なる帯の半分より内側）の候補だけを残す
   min_road_ratio: 0.0002      # 道路画素がこれ未満のタイルは保存しない（海・山林スキップ。峠道1本は残る程度）
   coarse_blur_sigma_px: 1.0   # 粗探索の角度刻み誤差を吸収するぼかし（2.0 だと疎な道路でも被覆9割超になり誤爆）
   format: png                 # 1bit 相当で圧縮。npz も可
 
-# ---------------- 04_search_coarse.py ----------------
+# ---------------- 文脈（枠の外側の道路の様子。04a の粗スコアの減点と、05 の指標に使う） ----------------
+context:
+  ring_outer_frac: 2.5        # 周辺 = 一辺が枠のこの倍の正方形（枠の中は除く）
+  pool_px: 4                  # 文脈は 4×4 画素ずつまとめた粗い格子で計算して戻す（滑らかな値なので差はほぼ無い・10 倍速い）
+  # 減点 = μ × max(0, grid − g0) × min(ring_lines, ring_lines_cap)（--mu 0 で減点なし＝v1 相当）
+  #   ring_lines = 周辺の道路率 × 枠の一辺 px / 2 ＝「枠幅あたり何本の道が通るか」（縮尺によらない）
+  #   四国の試験（μ=0）で、ロ の上位は格子の 1 区画の切り抜き（grid≈0.8・約 1.4 本、相関 0.66）、
+  #   格子でない ロ は相関 0.53。この差（約 0.15）を超える減点になるよう μ=0.3
+  mu: 0.3
+  g0: 0.3                     # これ以下の「向きのそろい具合」は格子とみなさない
+  ring_lines_cap: 2.0         # 密な格子でも減点はここで頭打ち（最大 0.3×0.7×2 = 0.42）
+  urban_ring_lines: 0.8       # 確認用：周辺 0.8 本以上かつ grid ≥ urban_grid を「住宅街の格子」と数える
+  urban_grid: 0.6
+  debug_places:               # 03 の文脈マップ確認画像（地方の範囲内のものだけ）
+    matsuyama: [132.7657, 33.8392]
+    takamatsu: [134.0465, 34.3428]
+    sapporo: [141.3508, 43.0618]
+    obihiro: [143.1960, 42.9240]
+
+# ---------------- 型ごとの探索の振り分け ----------------
+# 字の型（02 の templates_meta.json）→ 候補を出す探索。候補はどれも同じ列の形で
+# output/candidates/coarse_<探索>_<地方>.parquet に書き、05 は全部を同じ入口（common.read_candidates）から読む。
+routes:
+  A: ["04a"]                  # 線型：GPU のテンプレート相関
+  B: ["04b", "04a"]           # 離れた部品：部品の組み合わせ（P5）が主。04a の結果も併用
+  C: ["04b", "04a"]           # 輪：01b の輪の部品（P5）＋ 04a（大きい枠つき）
+  D: ["04c"]                  # 極端に単純：面白枠（P5）
+
+# ---------------- 04_search_coarse.py（04a） ----------------
 search_coarse:
+  fonts: [0]                  # v2: 粗探索は templates.fonts の 0 番（BIZ UD）だけ。2 書体目は精密評価で比べる
+  symmetry_skip: true         # 対称な字は重複する角度のカーネルを省く（templates の angle_unique）
+  kernels_per_batch: 96       # 1 回の FFT に載せるカーネル数（v1 の 2 字 × 2 書体 × 24 方向と同じ）
+  frames_by_type:             # 型ごとに探す枠幅（raster.frame_widths_m のうち）
+    A: [200, 320, 500, 800, 1250, 2000]
+    B: [200, 320, 500, 800, 1250, 2000]
+    C: [200, 320, 500, 800, 1250, 2000, 3000, 5000, 8000]
+  raw_output: output/candidates/coarse_raw_04a_{region}.parquet   # NMS 前の生ピーク（05 の一意性の指標用）
+  raw_topk_per_tile_per_char: 12
   device: cuda                # GPU（torch FFT 相関）。cuda が無ければ cpu で動く（遅い）
   chars_per_batch: 2          # 1回の FFT に載せる文字数（×フォント数×回転数のカーネル）。VRAM 12GB で 2
   block_px: 512               # タイルをこの大きさのブロックに分けて FFT（カーネル FFT を事前計算・空ブロックを省略）
   min_block_road_px: 30       # 道路画素がこれ未満のブロックは計算しない
   peak_threshold: 0.35
   nms_radius_frac: 0.5        # 枠幅 × この値以内の重複を抑制
-  topk_per_tile_per_char: 5
+  topk_per_tile_per_char: 5   # （v1）v2 は raw_topk_per_tile_per_char の生ピーク全部から全体 NMS する
   topk_per_char: 300          # 精密探索に回す件数
-  output: output/candidates/coarse_{region}.parquet
+  output: output/candidates/coarse_04a_{region}.parquet
   gallery_topn: 12            # 文字ごとの上位候補一覧画像に並べる数
   # --- 誤爆の自動検出（failures/auto_suspects に退避） ---
   hotspot_radius_m: 1000      # 別々の文字の上位候補がこの範囲に集中したら「重複事件」
@@ -115,9 +251,85 @@ search_coarse:
   hotspot_top_per_char: 10
   dense_flag: 0.30            # 枠内の道路画素率がこれ以上で上位3位に入ったら「市街地誤爆」
 
+# ---------------- 04b_search_parts.py（v2：B 型・C 型の部品の組み合わせ探索）----------------
+search_parts:
+  roads: search               # 04a と同じ道路集合（部品・交差点・文脈もこの集合）
+  fonts: [0]
+  frame_range_by_type:        # 枠幅 m の範囲（仮説の大きさは部品から連続に決まる）
+    B: [200, 2000]
+    C: [200, 8000]
+  spacings_m: [4, 16, 64, 256, 1024]   # 道路を点にする間隔（枠幅 × spacing_frac 以下の最大を使う）
+  spacing_frac: 0.02
+  tol_rel: 0.035              # 「沿っている」距離（枠幅に対して）
+  dir_tol_deg: 30             # 道の向きと字の線の向きの差の許容（横切る道を「沿っている」と数えない）
+  min_piece: 0.08             # 線の分かれ目で切った「画」の最小の長さ（枠＝1）。画ごとに被覆率を確かめる
+  key_min: 0.5                # 段 1：部品ごとの数点のうち沿っている割合の下限
+  part_cov_min: 0.6           # 段 2：いちばん合っていない部品の被覆率の下限（点が無い シ を落とす）
+  coverage_min: 0.7
+  precision_min: 0.5
+  gap_open_min: 0.6           # 部品のすき間を、すき間の向きに沿う道がつないでいない割合の下限（！ が 1 本の棒、を落とす）
+  short_end_open_min: 0.6    # 短い部品（点・払い。長さ 0.3 未満）の端は、外へ同じ向きに道が続いていないこと（端ごと 3 点中 2 点以上）
+  end_weight: 0.3             # 画の端の外へ同じ向きに道が続く割合 × この重みだけ shape を減らす
+  beta: 0.7                   # shape = F_β(被覆率, precision)。05 と同じ β
+  bbox_margin: 0.06           # precision は字の外接枠をこれだけ広げた中の道路で測る（外の根元の道は数えない）
+  anchor_min_arc: 0.15        # 仮説の足場にする部品の長さの下限（枠＝1）。シ・ツ の点（約 0.18）も足場にする
+  max_anchors: 3
+  straight_tol: 0.08          # 曲がった部品と鎖の「まっすぐさ」の差の許容
+  straight_min: 0.95          # まっすぐな部品（0.97 以上）に当てる鎖のまっすぐさの下限
+  n_round_angles: 24          # 丸い穴は向きが決まらないので 360° をこの数で（対称の字は重複を省く）
+  chain: {noise_frac_max: 0.5, min_chord_m: 30}
+  face: {circ_min: 0.80, kinds_always: [lollipop, ring, roundabout], noise_frac_max: 0.5, elong_tol: 0.25}
+  dot_end_check: true         # 点（！？の点）は行き止まり・切れ端であること（false は前後比較用）
+  fallback:                   # 準候補：本来の門の合格が if_below 件未満の字だけ、門を 1 段緩めて別の印（tier=fallback）で残す
+    enabled: true
+    if_below: 5
+    key_min: 0.34             # 段 1 も 1 段緩める（6 点中 2 点）
+    relax: {part_cov_min: 0.1, coverage_min: 0.1, precision_min: 0.1, gap_open_min: 0.2, short_end_open_min: 0.27}
+    topk: 50
+  rival_top: 3                # 紛らわしい字の表（02 confusion.json）の上位いくつと比べるか（強制の組は必ず）
+  rival_d_angle_deg: [-8, 0, 8]
+  rival_scales: [0.9, 1.0, 1.1]
+  nms_radius_frac: 0.5
+  context_topn: 3000          # 文脈（減点）を数える件数（shape の上位）
+  topk_per_char: 300
+  gallery_topn: 24
+
+# ---------------- 04c_search_fun.py（v2：D 型の面白枠）----------------
+search_fun:
+  roads: simple               # 駐車場だけ除いた道路集合（部品・交差点・孤立度もこの集合で数える）
+  fonts: [0]
+  frame_range: [100, 50000]   # 枠幅 m（北海道の何十 km の直線も入るように）
+  spacings_m: [4, 16, 64, 256, 1024]
+  spacing_frac: 0.02
+  tol_rel: 0.035
+  dir_tol_deg: 30
+  key_min: 0.6
+  coverage_min: 0.85          # 形は合格・不合格だけ（順位は孤立度×大きさ）
+  part_cov_min: 0.75
+  precision_min: 0.6
+  short_end_open_min: 0.6
+  beta: 0.7
+  bbox_margin: 0.06
+  straight_tol: 0.08
+  straight_min: 0.97
+  straight_min_by_char: {ー: 0.99}   # ー は鎖のまっすぐさ 0.99 以上（数 km の大きな枠でゆるく曲がる山道が通らないように）
+  min_chord_m: 40
+  face_circ_min: 0.80
+  plus_r4_min: 0.7            # ＋：腕の向きが直交に近い交差点（4θ のそろい具合）
+  plus_frame_max: 5000
+  plus_n_frames: 16
+  nms_radius_frac: 0.5
+  nms_frame_ratio: 3.0        # 面白枠は大きさ違いの重複が多いので広めにまとめる
+  context_topn: 5000
+  iso_min_longest: 0.5        # 「最長」の分類に入る孤立度の下限
+  frame_min_isolated: 300     # 「いちばん孤立」の分類に入る枠幅の下限 m
+  topk_per_char: 200
+  topk_per_category: 50
+  gallery_topn: 24
+
 # ---------------- 05_search_refine.py ----------------
 search_refine:
-  input: output/candidates/coarse_{region}.parquet
+  inputs: ["04a", "04b", "04c"]   # 読む探索（ファイルが無いものは飛ばす）。common.read_candidates
   refined_out: output/candidates/refined_{region}.parquet   # 地方ごとの評価結果。--select-all で全国分をまとめて選定
   angle_range_deg: 10         # 粗探索角 ± この範囲を
   angle_step_deg: 1           # 1度刻み
@@ -135,15 +347,43 @@ search_refine:
     #   （線92%/余計47%）が本物より上位に来たため、調和平均系に変更
     w_template: 0.1
     beta: 0.7
-  diversity_min_distance_m: 3000  # 同じ文字の上位候補同士の最小距離
-  cross_char_dedup:               # 別の文字が同じ交差点を取り合うのを防ぐ
-    enabled: true                 # false で失敗例B（く/へ・し/つ の重複）を再現
-    radius_m: 1000
-  topn_per_char: 15
+  # P6: 本来の門（refine_metrics の部品の照合で測った値）。05b で v1 の人の選択が全部通ることを確かめて決める
+  #   comp_cov_min：離れた部品（点・はらい）ごとの被覆率の最小。点の無い シ を落とす
+  #   part_cov_min：交点で切った画ごとの最小。画の多い字（サ・ケ）は短い画 1 本の取りこぼしで 0 になるので低めに
+  gate:
+    comp_cov_min: 0.5
+    part_cov_min: 0.0
+    hole_closed_min: 1.0          # 字の穴がすべて道路の面で閉じている（S 字カーブの ８ を落とす）
+    coverage_min: 0.6
+    precision_min: 0.4
+    gap_open_min: 0.6
+    fallback_relax: {comp_cov_min: 0.15, coverage_min: 0.1, precision_min: 0.1, gap_open_min: 0.2, hole_closed_min: 0.5}
+  selection:
+    topn_per_char: 18
+    bands_m: [400, 1200]          # 小 < 400 m ≤ 中 < 1,200 m ≤ 大
+    band_min: 4                   # 帯ごとに最低 4 件（足りなければほかの帯で埋める）
+    same_char_m: 3000             # 同じ字どうしの最小距離
+    cross_char_m: 1000            # 別の字との最小距離（失敗例B：く/へ・し/つ の重複）
+    used_m: 1000                  # v1 で使った地点からの最小距離
+    v1_selected: reference/v1/selected_glyphs.json
+    v1_parts: reference/v1/parts_selected.json
+    fallback_if_below: 5          # main の選定が全国でこれ未満の字だけ準候補を足す
+    fun_longest: 3                # 面白枠の字：最長の上位をまず何件入れるか
+    fun_isolated: 3               # 　　　　　　最も孤立した上位
   record_stats: true              # 枠内道路総延長 m・回転角（北=0°）・枠幅 m を候補に記録（Phase 4.5 統計用）
   save_run_config: true           # 探索に使った設定一式を結果フォルダに保存
   out_dir: output/candidates
   debug_dir: output/debug
+
+# ---------------- 05b_calibrate.py（P6：機械スコアの較正） ----------------
+calibration:
+  use: true                     # 05 で weights があれば較正後のスコアを使う
+  weights: data/calibration/weights.json
+  measured: data/calibration/v1_measured.parquet   # v1 の候補（46 字 × 15）を v2 の指標で測り直したもの
+  v1_top: reference/v1/top_candidates.json
+  v1_selected: reference/v1/selected_glyphs.json
+  v1_refined: reference/v1/refined_all.parquet       # 一意さ（同じ字の候補の数）を数える母集団
+  lambdas: [0.03, 0.1, 0.3, 1.0, 3.0, 10.0]          # L2 の強さの候補（1 字抜きの交差検証で選ぶ）
 
 # ---------------- 失敗・誤爆画像の退避（全スクリプト共通） ----------------
 failures:
@@ -157,7 +397,7 @@ gsi:
   tile_url: "https://cyberjapandata.gsi.go.jp/xyz/seamlessphoto/{z}/{x}/{y}.jpg"
   cache_dir: data/gsi_cache
   request_interval_sec: 1.0   # 実際にダウンロードしたときだけ待つ（キャッシュ命中は待たない）
-  zoom_min: 14
+  zoom_min: 10                # v2: 1〜4 km の巨大枠（１・ー・！）の引きモザイクが z=14 で数百枚になるのを防ぐ（地理院 seamlessphoto は z=2〜18 対応）
   zoom_max: 18
   user_agent: "JitsuzaiRoadFont-review/0.1"
 
@@ -166,20 +406,37 @@ review:
   view_px: 360                # 1候補の表示画像の一辺
   view_scale: 1.5             # 文字枠の何倍の範囲を見せるか
   photos_top_per_char: 5      # 航空写真を取る候補数（各文字の上位 N 件。再実行で増やせる・キャッシュは使い回し）
-  selected_out: output/selected_glyphs.json
+  selected_out: output/selected_glyphs_v2.json   # v2 で選んだ地点（ODbL）。ひらがなは reference/v1 の地点
 
 video:
   resolution: [1920, 1080]
   fps: 60
+  theme: A                      # A=地図帳・書体見本帳風（採用） / B=観測器・GIS 風
   target_total_minutes: 9     # YouTube 投稿用（9分構成・8分超）
   poster_resolution: [3840, 2160]
   typing_demo:
-    text: "いろはにほへと ちりぬるを わかよたれそ つねならむ うゐのおくやま けふこえて あさきゆめみし ゑひもせす"
-    replace: {"ゐ": "い", "ゑ": "え"}   # 46文字フォントで表示するための置換
-    frames_per_char: 12         # 60fps で 0.2 秒/文字（打鍵SEと同期）
+    text: "にほんの どうろ で できた フォント!\n「シツソン」も「6と9」も、ぜんぶ べつの みち。\n3318メートルの「ー」、1800メートルの「!」\nしろさとの「@」、かがやく 210もじ (100% どうろ)!"
+    replace: {}
+    frames_per_char: 22         # 60fps で約 0.37 秒/文字（約 35 秒で打ち切る）
   failures_dir: output/video_assets/failures
+  out_dir: output/video_assets
+  ffmpeg: ffmpeg                 # PATH にない場合はフルパス
+  crf: 18
+  dashboard:
+    photo_px: 960               # 左の航空写真パネル（正方形）
+    view_scale: 1.35            # 文字枠の何倍を写すか
+    # 航空写真の段（窓の半幅 = 枠×half、粗さ = 出力より何倍粗いタイルまで許すか）。広い段ほど粗くてよい
+    levels: [{half: 0.72, coarsen: 1.0}, {half: 2.0, coarsen: 1.6}, {half: 4.6, coarsen: 1.8}]
+    clip:                       # 1 文字あたりの解説クリップ（秒）
+      wide_hold: 0.8
+      zoom: 1.8
+      fade: 0.4
+      draw: 1.4
+      hold: 1.6
+      wide_half: 4.5            # 引きの絵の窓の半幅（枠×）
+  typing_view_half: 1.6         # タイピング背景の横半幅（枠×）
   scan_animation:
-    rotation_step_deg: 10       # 解説クリップ用（36方向）。実探索の刻みとは独立
+    rotation_step_deg: 15       # 解説クリップの回転の刻み。実際の粗探索（templates.rotations.coarse_step_deg）と同じ 24 方向に合わせる
     duration_sec: 8
   # ダッシュボード下部バーに常時表示する出典（2点併記で固定）
   dashboard_footer: "出典：国土地理院（地理院タイルを加工して作成） / Map data © OpenStreetMap contributors"
@@ -189,6 +446,178 @@ video:
     - "出典：国土地理院（地理院タイル「全国最新写真（シームレス）」を加工して作成）"
     - "出典：国土交通省 国土数値情報（行政区域データ）を加工して作成"
 
+# ---------------- 10_build_video.py（本編動画のビルド） ----------------
+video_build:
+  script: video_production/script.md        # カット ID・台本の尺・ナレーション
+  timeline: video_production/timeline.yaml  # 演出（素材・ケインバーンズ・トランジション・SE・BGM）
+  out: output/final/main_video.mp4
+  parts_dir: output/final/parts
+  audio_dir: output/final/audio             # mix.wav と voice/se/bgm の各トラック（編集ソフト用）
+  srt: video_production/subtitles.srt
+  chapters: video_production/chapters.txt
+  resolved: video_production/timeline_resolved.json
+  subtitle_max_chars: 28
+  subtitle_line_chars: 28    # 1 枚を 1 行に収める（2 行だと画面下の地名・数字に重なるため）
+  bgm_dir: assets/bgm                       # bgm_01_explain / bgm_02_discovery / bgm_03_rush / bgm_04_ending（.mp3 など）
+  se_dir: assets/se                         # se_type / se_flash / se_page / se_ui / se_row（.wav など）
+  encode: {preset: medium, crf: 18}
+  voice:
+    engine: voicevox                        # voicevox / none（無音の仮尺）
+    url: http://127.0.0.1:50021
+    speaker: 13                             # 青山龍星（ノーマル）
+    credit: "VOICEVOX:青山龍星"
+    speed: 1.0
+    pitch: 0.0
+    intonation: 1.0
+    volume: 1.0
+    pre: 0.05                               # 文頭・文末の無音（秒）
+    post: 0.1
+    sentence_gap: 0.3                       # 文と文の間
+    lead: 0.35                              # カットの頭からしゃべり始めるまで
+    tail: 0.5                               # しゃべり終わってから次のカットまでの最低限
+    fallback_cps: 5.3                       # 無音の仮尺：1 秒あたりの文字数（約 320 字/分）
+    recorded_dir: video_production/voice    # <カットID>.wav があれば合成より優先（カット 1 本ぶん）
+    cache_dir: video_production/voice_cache
+    readings:                               # 読み間違い対策（字幕はそのまま、声だけ置き換える）
+      - ["北海道中札内村", "北海道、ナカサツナイムラ"]
+      - ["北海道利尻富士町", "北海道、りしりふじちょう"]
+      - ["北海道別海町", "北海道、べっかいちょう"]
+      - ["ロは別海町", "ロは、べっかいちょう"]
+      - ["トは大和郡山市", "トは、やまとこおりやまし"]
+      - ["長野県上田市の「ネ」", "長野県うえだしの、ネ"]
+      - ["鬼門「ネ」", "きもん、ネ"]
+      - ["熊本県菊池市の道", "熊本県きくちしの、みち"]
+      - ["気になった方", "きになったかた"]
+      - ["ぜんぶ日本の", "ぜんぶ、にほんの"]
+      - ["全部で210文字", "ぜんぶで、にひゃくじゅうもじ"]
+      - ["含め27グリフ", "ふくめ、にじゅうななぐりふ"]
+      - ["道路721万本", "どうろ、ななひゃくにじゅういちまんぼん"]
+      - ["全国721万本", "ぜんこく、ななひゃくにじゅういちまんぼん"]
+      - ["S字山道", "エスジのやまみち"]
+      - ["山道", "やまみち"]
+      - ["中札内村", "ナカサツナイムラ"]
+      - ["利尻富士町", "りしりふじちょう"]
+      - ["別海町", "べっかいちょう"]
+      - ["城里町", "しろさとまち"]
+      - ["長浜市", "ナガハマシ"]
+      - ["川上村", "かわかみむら"]
+      - ["菊池市", "きくちし"]
+      - ["上田市", "うえだし"]
+      - ["熊野市", "くまのし"]
+      - ["南部町", "なんぶちょう"]
+      - ["白山市", "ハクサンシ"]
+      - ["新十津川町", "しんとつかわちょう"]
+      - ["宇陀市", "うだし"]
+      - ["名寄市", "なよろし"]
+      - ["北広島町", "きたひろしまちょう"]
+      - ["人吉市", "ひとよしし"]
+      - ["宮崎市", "みやざきし"]
+      - ["猿払村", "さるふつむら"]
+      - ["えりも町", "えりもちょう"]
+      - ["恵那市", "えなし"]
+      - ["島田市", "しまだし"]
+      - ["長岡市", "ナガオカシ"]
+      - ["栗原市", "くりはらし"]
+      - ["砂川市", "すながわし"]
+      - ["糸魚川市", "いといがわし"]
+      - ["大和郡山市", "やまとこおりやまし"]
+      - ["大仙市", "だいせんし"]
+      - ["富津市", "ふっつし"]
+      - ["輪島市", "わじまし"]
+      - ["日本中", "にほんじゅう"]
+      - ["日本の", "にほんの"]
+      - ["1本道", "いっぽんみち"]
+      - ["1本", "いっぽん"]
+      - ["1万3千件", "いちまんさんぜんけん"]
+      - ["3件", "さんけん"]
+      - ["v2.0", "バージョンにーてんぜろ"]
+      - ["v0.1", "バージョンぜろてんいち"]
+      - ["伸ばし棒の「ー」", "のばしぼう"]
+      - ["円マークの「￥」", "えんまーく"]
+      - ["ハテナマークの「？」", "はてなまーく"]
+      - ["「￥」", "えんまーく"]
+      - ["「％」", "ぱーせんと"]
+      - ["「？」", "はてなまーく"]
+      - ["「ー」", "のばしぼう"]
+      - ["「ー」は", "のばしぼうは"]
+      - ["「ー」の", "のばしぼうの"]
+      - ["「＠」", "あっとまーく"]
+      - ["「！」", "びっくりまーく"]
+      - ["「シ」", "シ"]
+      - ["「ツ」", "ツ"]
+      - ["「ン」", "ン"]
+      - ["「シ・ツ・ソ・ン」", "シ、ツ、ソ、ン"]
+      - ["「6と9」", "ろくと、きゅう"]
+      - ["「お・な・ね・の・ほ・む・め・よ」", "お、な、ね、の、ほ、む、め、よ"]
+      - ["「お・か・き・ほ・む・ゆ」", "お、か、き、ほ、む、ゆ"]
+      - ["シ・ツ・ホ・％", "シ、ツ、ホ、パーセント"]
+      - ["中の人", "なかのひと"]
+      - ["全118地点", "ぜん、ヒャクジュウハチちてん"]
+      - ["24の指標", "にじゅうよんのしひょう"]
+      - ["19文字", "じゅうきゅうもじ"]
+      - ["9文字", "きゅうもじ"]
+      - ["8キロ", "ハチキロ"]
+      - ["1800メートル", "せんはっぴゃくめーとる"]
+      - ["4,049メートル", "よんせんよんじゅうきゅうめーとる"]
+      - ["1,900メートル", "せんきゅうひゃくめーとる"]
+      - ["1,295枚", "せんにひゃくきゅうじゅうごまい"]
+      - ["721万本", "ななひゃくにじゅういちまんぼん"]
+      - ["210文字", "にひゃくじゅうもじ"]
+      - ["27グリフ", "にじゅうななぐりふ"]
+      - ["1.8キロ", "いってんハチキロ"]
+      - ["3.3キロ", "さんてんさんきろ"]
+      - ["66.1キロ", "ろくじゅうろくてんいちきろ"]
+      - ["56.3キロ", "ごじゅうろくてんさんきろ"]
+  audio:
+    voice_db: 0
+    bgm_db: -17                             # BGM の基本の音量
+    duck_db: -11                            # ナレーション中はさらにこれだけ下げる
+    duck_attack: 0.12
+    duck_release: 0.6
+    duck_hold: 0.25
+    bgm_fade_in: 1.2
+    bgm_fade_out: 1.8
+    se_db: {default: -6, SE-key: -12}
+    loudnorm: "I=-14:TP=-1.5:LRA=11"        # 最終書き出しの音量（下の sound があるときは使わない）
+  # 音の設計（図録トーン）。これがあると timeline.yaml の bgm:／se: は使わず、ここの決まりで鳴らす。
+  # 区間はカット ID で書き、秒は timeline の実際の時刻から決まる。音源が無いトラックは警告を出して飛ばす。
+  sound:
+    narration_lufs: -15                     # ナレーションをこの統合ラウドネスにそろえる
+    bgm_under_voice_lu: 20                  # ナレーション中の BGM は、声よりこれだけ低く（-35 LUFS）
+    duck_db: 6                              # 声の無い所では BGM をこれだけ戻す（-29 LUFS）
+    duck_attack: 0.15
+    duck_release: 0.8
+    duck_hold: 0.3
+    bgm_measure_hp: 200                     # BGM の音量は 200 Hz 以上（声と同じ帯域）で測る。低音の多い曲が小さく聞こえない
+    bgm_lowcut_hz: 80                       # BGM の 80 Hz 以下を軽く切る（上げても低音がこもらない）
+    # 曲ごとの手直しは bgm の各行に gain_db: 2 のように書く（+ で大きく）
+    bgm_crossfade: 1.25                    # 区間の切り替え（曲→曲は等パワーで重ねる。無音→曲はフェードイン）
+    loop_crossfade: 1.0                     # 曲が区間より短いときのループのつなぎ目
+    final_fade_out: 3.5                     # 動画の最後をこの秒でフェードアウト（afade=t=out と同じ）
+    ceiling_db: -1.5                        # ピークの上限（超える所だけリミッター）
+    bgm:                                    # assets/bgm/<track>.*（<track>_曲名.mp3 でも可）
+      - {from: "1-1", to: "1-2", track: none}
+      - {from: "1-3", to: "3-4", track: bgm_01_explain}
+      - {from: "4-1", to: "5-5", track: bgm_02_discovery}
+      - {from: "6-1", to: "6-2", track: bgm_01_explain}
+      - {from: "7-1", to: "7-2", track: bgm_04_ending}
+      - {from: "8-0", to: "8-6", track: bgm_03_rush}
+      - {from: "8-7", to: "8-7", track: bgm_04_ending}
+    lift:
+      - {cut: "7-2", from: 0.5, to: "s0-0.5", db: 6, ramp_up: 1.5, ramp_down: 1.2}
+    se_lu: {se_type: -16, se_flash: -14, se_page: -15, se_ui: -16, se_row: -21}
+    se_peak_db: -6
+    se:
+      type: {"1-1": all, "7-2": all}
+      flash: ["1-3", "1-4"]
+      page_parts: [2, 3, 4, 5, 6, 7, 8]
+      ui:
+        "2-1": ["shot0+0.3", "shot1+0.1"]
+        "3-1": [0.4]
+        "3-4": ["shot1", "shot2"]
+        "4-2": ["shot1"]
+      row: ["8-1", "8-2", "8-3", "8-4", "8-5", "8-6"]
+
 font:
   # 07_build_font.py で name テーブルと README に埋め込む
   copyright: "Map data © OpenStreetMap contributors (ODbL: https://www.openstreetmap.org/copyright)"
@@ -196,7 +625,7 @@ font:
   bundle_with_zip: [README.txt, selected_glyphs.json]   # selected_glyphs.json は ODbL（ODbL 4.6 条対応）
   family: JitsuzaiRoad
   family_ja: 実在道路
-  version: "0.1"
+  version: "2.0"
   out_dir: output/font
   ofl_source: data/raw/fonts/OFL-ZenMaruGothic.txt     # OFL 1.1 本文の流用元（著作権行だけ差し替える）
   upm: 1000
@@ -207,7 +636,7 @@ font:
   near_glyph_tol: 45          # お手本の中心線からこの距離（単位）以内の道路を使う
   min_piece_factor: 2.6       # tol×この値より短い道路片（横切るだけの道）は捨てる
   simplify_units: 1.5
-  small_kana: {chars: "ぁぃぅぇぉっゃゅょゎ", from: "あいうえおつやゆよわ", scale: 0.62, center: [470, 230]}
+  small_kana: {scale: 0.62, center: [470, 230]}   # 字の組は chars.small_kana（v1 のひらがな小書きは v0.1 から取り込み）
   voiced:
     base_scale: 0.88          # 濁点・半濁点付きは元の字を少し縮めて左下へ
     base_shift: [-35, -40]
